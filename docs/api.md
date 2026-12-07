@@ -1251,12 +1251,12 @@ Response `201`, with `Cache-Control: no-store`:
 ```json
 {
   "account_number": "4821937065",
-  "api_key": "sk_test_Q7mX2pL9vR4tK8nB3cW6yH1dF5gJ0sZa",
+  "api_key": "sk_test_<32 random characters>",
   "id": "acct_01jfz7c3d5e7f9g1h3j5k7m9np",
   "name": "Northwind Traders",
   "object": "client",
   "routing_number": "021000021",
-  "webhook_secret": "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSwXbYcZdEeFfA="
+  "webhook_secret": "whsec_<base64 of 32 random bytes>"
 }
 ```
 
@@ -1306,7 +1306,7 @@ curl -s -X POST $API/internal/clients/acct_01jfz7c3d5e7f9g1h3j5k7m9np/rotate_key
 Response `200`, with `Cache-Control: no-store`:
 
 ```json
-{ "api_key": "sk_test_Vb8Nq3Ws6Ze1Rt4Yu7Ip0Oa2Sd5Fg9Hj", "id": "acct_01jfz7c3d5e7f9g1h3j5k7m9np", "object": "api_key" }
+{ "api_key": "sk_test_<32 random characters>", "id": "acct_01jfz7c3d5e7f9g1h3j5k7m9np", "object": "api_key" }
 ```
 
 Errors: `400 invalid_body`, `400 parameter_missing`, `404 resource_missing`.

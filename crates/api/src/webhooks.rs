@@ -64,6 +64,8 @@ pub fn verify(
 mod tests {
     use super::*;
 
+    /// Example key from the Standard Webhooks specification. It is public and
+    /// signs nothing real.
     const SECRET: &str = "whsec_MfKQ9r8GKYqrTwjUPD8ILPZIo2LaLaSw";
 
     #[test]
