@@ -349,6 +349,51 @@ async fn stuck_payout_is_replaced_at_the_same_nonce() {
     assert_eq!(journal.all().len(), 2);
 }
 
+/// Several attempts at the same payment at once (for example the submitter
+/// and the recovery job) send one transaction with one nonce. An attempt
+/// that waited for the wallet lock must notice that another attempt already
+/// sent or landed the payout, and send nothing itself.
+#[tokio::test]
+async fn simultaneous_attempts_at_one_payment_use_one_nonce() {
+    let Some(c) = chain().await else { return };
+    let journal = Arc::new(MemoryJournal::default());
+    let rail = rail(&c, 1, Duration::from_secs(10), journal.clone());
+    let carol = Address::repeat_byte(0xC0);
+    for round in 0..5u64 {
+        let i = ix(700 + round, carol, 100);
+        let mut tasks = Vec::new();
+        for _ in 0..6 {
+            let (rail, i) = (rail.clone(), i.clone());
+            tasks.push(tokio::spawn(async move { rail.submit(&i).await }));
+        }
+        for t in tasks {
+            // Each attempt either reports the payout or asks to be retried
+            // later; none may fail outright or be rejected.
+            match t.await.expect("join") {
+                Ok(SubmitOutcome::Accepted { .. } | SubmitOutcome::Unknown) => {}
+                Err(RailError::Unavailable(_)) => {}
+                other => panic!("unexpected outcome {other:?}"),
+            }
+        }
+        let nonces: BTreeSet<u64> = journal
+            .all()
+            .iter()
+            .filter(|t| t.message_id == i.message_id)
+            .map(|t| t.nonce)
+            .collect();
+        assert_eq!(
+            nonces.len(),
+            1,
+            "round {round}: one payment, one nonce: {nonces:?}"
+        );
+    }
+    let token = ITestAdmin::new(c.usdc, &c.owner);
+    assert_eq!(
+        token.balanceOf(carol).call().await.expect("bal"),
+        U256::from(5_000_000u64)
+    );
+}
+
 /// The deposit scanner finds transfers into watched addresses only.
 #[tokio::test]
 async fn deposit_scanner_finds_watched_transfers() {

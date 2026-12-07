@@ -10,7 +10,9 @@
 //!   payment finds the nonce it used.
 //! - Nonces are chosen while holding a lock on the wallet that every service
 //!   instance shares (a database advisory lock), so two instances never pick
-//!   the same nonce.
+//!   the same nonce. Once it holds the lock, an attempt checks again whether
+//!   the payment was already sent or paid, so two overlapping attempts at
+//!   one payment never use two nonces.
 //! - A transaction that was dropped, or is stuck because fees rose, is
 //!   replaced with the same nonce and higher fees, and only if the journal
 //!   shows that nonce belongs to the same payment. A transaction that is
@@ -533,10 +535,14 @@ impl BaseUsdcRail {
     }
 
     /// A journaled transaction for this message that is still waiting in the
-    /// mempool, and whether its fee is still enough to be mined.
+    /// mempool, and whether its fee is still enough to be mined. A
+    /// transaction mined after block `seen` also counts as waiting (with an
+    /// adequate fee): the caller judged the vault at `seen`, so it has not
+    /// yet seen what that transaction did.
     async fn waiting_in_mempool(
         &self,
         message_id: &str,
+        seen: u64,
     ) -> Result<Option<(ChainTx, bool)>, RailError> {
         for tx in self.our_txs(message_id).await? {
             let Ok(hash) = tx.tx_hash.parse::<B256>() else {
@@ -550,8 +556,10 @@ impl BaseUsdcRail {
             else {
                 continue;
             };
-            if t.block_number.is_some() {
-                continue;
+            match t.block_number {
+                Some(b) if b > seen => return Ok(Some((tx, true))),
+                Some(_) => continue,
+                None => {}
             }
             let base = self
                 .provider
@@ -593,7 +601,7 @@ impl BaseUsdcRail {
     ) -> Result<RailStatus, RailError> {
         let latest = self.block_number().await?;
         if !self.executed_at(id, latest).await? {
-            if let Some((tx, true)) = self.waiting_in_mempool(message_id).await? {
+            if let Some((tx, true)) = self.waiting_in_mempool(message_id, latest).await? {
                 return Err(RailError::Unavailable(format!(
                     "payout transaction {} is waiting in the mempool",
                     tx.tx_hash
@@ -736,6 +744,21 @@ impl Rail for BaseUsdcRail {
         let pending = {
             // One writer per wallet, across every service instance.
             let _lock = self.journal.lock_wallet(&self.operator_hex).await?;
+            // Another attempt at this payment (the submitter and the recovery
+            // job can overlap) may have sent or landed the payout while this
+            // one waited for the lock. Ask again now that no other attempt
+            // can send: a transaction still in the mempool makes this an
+            // error, so nothing new is sent.
+            match self
+                .status_of(id, &ix.message_id, Some((to, amount)))
+                .await?
+            {
+                RailStatus::NotFound => {}
+                RailStatus::Settled { rail_ref } | RailStatus::Pending { rail_ref } => {
+                    return Ok(SubmitOutcome::Accepted { rail_ref })
+                }
+                RailStatus::Rejected { reason } => return Ok(SubmitOutcome::Rejected { reason }),
+            }
             let mined = self
                 .provider
                 .get_transaction_count(self.operator)
