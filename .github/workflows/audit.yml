@@ -1,0 +1,24 @@
+name: audit
+
+# Checks Cargo.lock against the RustSec advisory database. Runs when
+# dependencies change and once a week, since new advisories appear even when
+# the code does not change. Ignored advisories are listed, with reasons, in
+# .cargo/audit.toml.
+on:
+  push:
+    paths: ["**/Cargo.toml", "Cargo.lock", ".cargo/audit.toml", ".github/workflows/audit.yml"]
+  pull_request:
+    paths: ["**/Cargo.toml", "Cargo.lock", ".cargo/audit.toml", ".github/workflows/audit.yml"]
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  cargo-audit:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
+      - run: cargo audit

@@ -26,6 +26,8 @@
 - Deployed on Base Sepolia, owned by a 2-of-3 Safe, source verified
 - Reconciliation against the Fed statement and the vault
 - Prometheus metrics; demo dashboard; exactness and conservation tests
+- Container images for the service and the demo, published with each release;
+  dependency audit in CI
 
 ## Next
 - [ ] Download and load the full SDN list (`sdn.csv` plus alternate names) on a schedule

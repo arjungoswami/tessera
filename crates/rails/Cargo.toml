@@ -19,7 +19,7 @@ rand.workspace = true
 async-trait.workspace = true
 chrono.workspace = true
 chrono-tz = "0.10"
-quick-xml = { version = "0.38", features = ["serialize"] }
+quick-xml = { version = "0.41", features = ["serialize"] }
 reqwest.workspace = true
 uuid = { version = "1", features = ["v5"] }
 alloy = { workspace = true, optional = true }

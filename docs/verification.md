@@ -21,6 +21,8 @@ the ability to fail.
 | USDC end to end | `crates/api/tests/usdc_e2e.rs` | The service paying out through the vault on anvil, one nonce per payment |
 | USDC rail on a real EVM | `crates/rails/tests/base_anvil.rs` | The compiled vault on anvil: payout, confirmation depth, refused duplicate, concurrent payouts through the nonce manager, pause, a dropped transaction replaced at the same nonce, the deposit scanner |
 | Public testnet | `scripts/testnet-demo.sh` | Real payouts and deposits on Base Sepolia through a vault owned by a 2-of-3 Safe, reconciled against the chain |
+| Demo image | `scripts/docker-smoke.sh` (CI job `docker`) | The demo container starts from a clean build; a wire comes in, a wire and a USDC payment go out, a deposit is credited, and the invariants and reconciliation come back clean |
+| Dependencies | `cargo audit` (workflow `audit`) | No known vulnerable crate is compiled in; runs weekly and on dependency changes. Ignored advisories and the reason for each are in `.cargo/audit.toml` |
 
 The simulation is deterministic per seed, so any failure is reproducible with
 `cargo run -p sim -- --seed <N>`. Database tests need `DATABASE_URL` (they

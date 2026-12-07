@@ -1,5 +1,11 @@
-# Local development: Postgres only. The service applies migrations itself on
-# startup (sqlx), and tests create a fresh database per test.
+# postgres: PostgreSQL for local development and tests. The service applies
+#   migrations itself on startup (sqlx), and tests create a fresh database per
+#   test. Start it with `docker compose up -d --wait`.
+#
+# demo: the whole system with the dashboard, no Rust or Foundry needed.
+#   Start it with `docker compose up demo`, then open
+#   http://localhost:8080/dashboard#token=demo-admin-token-0001
+#   It uses its own database, which starts empty on every run.
 services:
   postgres:
     image: postgres:17
@@ -11,6 +17,37 @@ services:
       - "127.0.0.1:5432:5432"   # local only
     volumes:
       - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tessera"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  demo:
+    profiles: ["demo"]
+    image: ghcr.io/arjungoswami/tessera-demo:latest
+    build:
+      context: .
+      target: demo
+    depends_on:
+      demo-db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgres://tessera:tessera@demo-db:5432/tessera
+      TESSERA_DEMO_PORT: ${TESSERA_DEMO_PORT:-8080}
+    ports:
+      - "127.0.0.1:${TESSERA_DEMO_PORT:-8080}:8080"   # local only
+    init: true
+
+  demo-db:
+    profiles: ["demo"]
+    image: postgres:17
+    environment:
+      POSTGRES_USER: tessera
+      POSTGRES_PASSWORD: tessera   # local demo only
+      POSTGRES_DB: tessera
+    tmpfs:
+      - /var/lib/postgresql/data
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U tessera"]
       interval: 2s

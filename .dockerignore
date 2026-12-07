@@ -1,0 +1,9 @@
+# Only what the image needs is copied in (see Dockerfile); this keeps build
+# output and local files out of the build context.
+target
+.git
+.env
+.env.*
+contracts/out
+contracts/cache
+contracts/broadcast

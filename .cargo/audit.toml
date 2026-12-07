@@ -1,0 +1,16 @@
+# Settings for `cargo audit` (run in CI). Each ignored advisory says why it
+# does not apply. Review this list whenever dependencies change.
+[advisories]
+ignore = [
+    # rsa and libsqlite3-sys appear in Cargo.lock only because sqlx lists its
+    # MySQL and SQLite drivers as optional dependencies. Tessera enables only
+    # the Postgres driver, so neither crate is compiled
+    # (`cargo tree -i rsa --target all` prints nothing).
+    "RUSTSEC-2023-0071",
+    "RUSTSEC-2026-0459",
+    # crypto-bigint 0.5 comes in through alloy's secp256k1 signer and has no
+    # fixed release on that line yet. The operator key signs locally, one
+    # transaction at a time, so an attacker has no way to time many signing
+    # operations. Remove this once alloy moves to a fixed version.
+    "RUSTSEC-2026-0387",
+]
