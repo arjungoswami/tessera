@@ -233,6 +233,12 @@
     </section>
 
     <section class="slab">
+      <h2>What just happened</h2>
+      <p class="hint">A plain description of each scenario you ran and what the system did.</p>
+      <div class="log" id="log"><div>Nothing yet. Start with "Receive a $100,000 wire" below.</div></div>
+    </section>
+
+    <section class="slab">
       <h2>Try it</h2>
       <p class="hint">Each button runs one scenario against the live service. The panels on the right change as it happens.</p>
       <div class="groups" id="actions"></div>
@@ -249,11 +255,6 @@
       <div id="deposit-box" class="empty">Loading the deposit address…</div>
     </section>
 
-    <section class="slab">
-      <h2>What just happened</h2>
-      <p class="hint">A plain description of each scenario you ran and what the system did.</p>
-      <div class="log" id="log"><div>Nothing yet. Start with "Receive a $100,000 wire".</div></div>
-    </section>
   </div>
 
   <div class="col">
@@ -783,7 +784,7 @@ async function setupUsdc() {
     return;
   }
   box.append(el("div", { class: "hint", style: "margin:0 0 4px" }, "The client's deposit address. USDC sent here is credited after it is final:"),
-    el("div", { class: "row" }, el("span", { class: "addr" }, r.data.address), explorerLink("address", r.data.address)));
+    el("div", { class: "row" }, el("span", { class: "addr" }, r.data.address), status.explorer_url ? explorerLink("address", r.data.address) : null));
   const funder = status.chain.demo_funder;
   if (funder) {
     // Pay out to the demo wallet by default, so test USDC goes back where it came from.
