@@ -1,33 +1,105 @@
 # Tessera
 
-Tessera is a small core banking engine written in Rust. It keeps client
-balances in US dollars in a double-entry ledger stored in PostgreSQL, and it
-can send money out in two ways:
+Tessera is a small core banking system written in Rust. Clients hold US dollar
+balances in a double-entry ledger stored in PostgreSQL. They can send money out
+as a **Fedwire** wire (to a Fedwire simulator included here) or as **USDC on
+Base** (through a smart contract, `PayoutVault`), and they can receive money
+both ways. Every payment is screened against a sanctions list, and the ledger
+is reconciled continuously against the Fed's statement and the chain.
 
-- as a **Fedwire** wire transfer, using ISO 20022 messages sent to a Fedwire
-  simulator that is included in this repository, and
-- as **USDC on Base**, through a smart contract called `PayoutVault`.
+The project is built around two promises that must hold even when things go
+wrong: **a payment is never sent twice**, and **money is never created or lost
+in the ledger**. The tests break things on purpose (lost replies, crashes
+between sending and recording, client retries, a misbehaving bank) and then
+check that both promises still hold.
 
-It also receives incoming wires: it matches each one to a client account,
-screens the sender against a sanctions list, and then credits the client,
-holds the money for review, or parks it in a suspense account if no client
-matches.
+![The Tessera demo dashboard](docs/img/dashboard.png)
 
-The project focuses on two properties that matter in payments:
+## Try it
 
-1. A payment is never sent twice.
-2. Money is never created or lost in the ledger.
+You need Docker, Rust (stable), [Foundry](https://getfoundry.sh) (`forge`,
+`anvil`, `cast`), `curl` and `jq`.
 
-Both have to hold even when things go wrong: a process crashes after sending a
-payment but before recording that it did, a bank does not answer, an answer
-is lost on the network, or a client retries the same request. The repository
-includes tests that cause these failures on purpose and then check that the
-ledger is still correct.
+```bash
+git clone --recurse-submodules https://github.com/arjungoswami/tessera
+cd tessera
+./scripts/demo.sh dashboard
+```
+
+This starts PostgreSQL, a local blockchain (anvil) with the vault deployed, the
+Fedwire simulator and Tessera, then opens the dashboard in your browser. Each
+button on the left runs one scenario against the running system, and the panels
+on the right show what happened:
+
+- receive a wire from another bank, send a wire, retry the same request
+- send USDC on chain, and receive USDC at the client's own deposit address
+- the Fed loses its reply to a wire: Tessera asks the Fed what happened
+  instead of sending again
+- a payment to a name on the sanctions list waits for a reviewer
+- a large payment needs two different reviewers
+- money from a sanctioned sender is held, then released or sent back
+- a receiving bank returns a wire that had already settled
+- freezing an account
+
+"What just happened" explains each step in plain words. The ledger, the review
+queue, incoming money, events and reconciliation update live.
+
+For a scripted walkthrough in the terminal instead, run `./scripts/demo.sh`.
+Press Ctrl-C to stop everything either script started.
+
+### On Base Sepolia (public testnet)
+
+A vault is deployed on Base Sepolia and pays out real testnet USDC:
+
+| | Address |
+|---|---|
+| PayoutVault (source verified) | [`0x5966944f3E1ae0D0f340f43B373FF626FA411085`](https://sepolia.basescan.org/address/0x5966944f3E1ae0D0f340f43B373FF626FA411085) |
+| Owner: a 2-of-3 Safe multisig | [`0xD04cAb42A29D8ed0c50f2b0f5CB91128Cc33a004`](https://sepolia.basescan.org/address/0xD04cAb42A29D8ed0c50f2b0f5CB91128Cc33a004) |
+| USDC (Circle, testnet) | [`0x036CbD53842c5426634e7929541eC2318f3dCF7e`](https://sepolia.basescan.org/address/0x036CbD53842c5426634e7929541eC2318f3dCF7e) |
+
+`./scripts/testnet-demo.sh dashboard` runs the same dashboard against it, and
+transaction hashes link to Basescan. To deploy your own vault and Safe, see the
+[testnet runbook](docs/testnet.md).
+
+## What it does
+
+- **Double-entry ledger.** Every movement of money is a journal whose entries
+  add up to zero in each currency. Amounts are whole numbers of cents (or USDC
+  base units), never floating point. Ledger tables accept only inserts.
+- **Payments API** in the style of common payment APIs: idempotency keys,
+  cursor pagination, `expand[]`, ETags, structured errors, versioning, signed
+  webhooks ([Standard Webhooks](https://www.standardwebhooks.com/)).
+- **Fedwire** with ISO 20022 messages (pacs.008 to send, pacs.002 replies,
+  pacs.028 status queries, pacs.004 returns), business days, Fed holidays and
+  the 6 pm Eastern cutoff.
+- **USDC on Base** through a vault contract that pays each payment at most
+  once, within a daily limit, and can be paused. Payments are completed only
+  when final on chain. Stuck transactions are replaced with the same nonce.
+- **Incoming money:** wires are matched to accounts; USDC deposits are found
+  at per-client addresses and credited once final; unmatched money goes to
+  suspense.
+- **Compliance:** sanctions screening of names and wallet addresses, manual
+  review, a two-person rule for large amounts with per-reviewer tokens,
+  account freezes, saved payees that can be blocked, and returns.
+- **Checks that never stop:** nine ledger invariants and line-by-line
+  reconciliation with the Fed statement and the vault, shown on the dashboard
+  and exported as Prometheus metrics.
+
+## How the promises are kept
+
+| Promise | How |
+|---|---|
+| Money is conserved | Journals must balance; Rust refuses to build one that does not, and PostgreSQL checks again at commit. Mistakes are fixed with new journals, never edits. |
+| No overdrafts | The balance check and the hold on the funds happen in one transaction with the balance row locked. 50 simultaneous $30 payments against $1,000 give exactly 33 accepted. |
+| A request is processed once | The idempotency key, the payment and the stored response are written in one transaction. 20 simultaneous retries with one key create one payment. |
+| A payment is sent once | Tessera records "submitting" before it sends. If it crashes or gets no answer, a recovery job asks the rail about the payment's fixed message ID, and sends again only if the rail never saw it, with the same ID. The vault also refuses any ID it has already paid. |
+| Final means final | A wire is completed on the Fed's settlement; USDC after enough confirmations, checked against the vault's own record. |
+| The books match the world | Every Fed statement line and the vault's balance are matched against the ledger. A mismatch is reported as a break. |
 
 ## A quick look at the failure tests
 
-The simulator in `crates/sim` runs tens of thousands of payments while
-injecting failures, and then checks the ledger:
+The simulation in `crates/sim` runs tens of thousands of payments while
+injecting failures, then checks the ledger:
 
 ```
 $ cargo run --release -p sim -- --payments 50000
@@ -44,10 +116,9 @@ journals posted      116631
 invariant violations 0
 ```
 
-To show that these checks can actually catch a mistake, the simulator has a
-mode with a deliberately wrong retry policy: after a timeout it sends the
-payment again instead of asking the bank what happened. The same checks then
-report the double payments:
+To show that the checks can catch a real mistake, `--naive-retry` switches to
+a wrong retry policy (send again after a timeout instead of asking). The same
+checks then find the double payments:
 
 ```
 $ cargo run --release -p sim -- --naive-retry
@@ -57,135 +128,74 @@ invariant violations 3
   ✗ reconciliation break: ledger reserves outflow 631425331 != rail settled 661080860
 ```
 
-## Running it
+The contract is checked with Foundry fuzz and invariant tests, Halmos
+(symbolic execution) and Certora (formal rules over every reachable state), and
+a mutation script plants 13 known bugs to confirm the tests catch each one.
+See [docs/verification.md](docs/verification.md).
 
-You need Docker, Rust (stable), Foundry (`forge`, `anvil`, `cast`), `curl` and
-`jq`. Clone with submodules, because the contract tests use `forge-std`:
+## Documentation
 
-```bash
-git clone --recurse-submodules https://github.com/arjungoswami/tessera
-cd tessera
-./scripts/demo.sh
-```
+| | |
+|---|---|
+| [How it works](docs/architecture.md) | The parts, diagrams, and the life of a payment |
+| [API reference](docs/api.md) | Every endpoint, with examples, errors and webhooks |
+| [Design](docs/design.md) | Requirements, ledger accounts, failure handling |
+| [Testing](docs/verification.md) | What each layer of tests shows |
+| [Testnet runbook](docs/testnet.md) | Deploying the vault and a Safe owner on Base Sepolia |
+| [Decision records](docs/adr/) | Why the main choices were made |
+| [Roadmap](docs/roadmap.md) | What is done and what is next |
 
-The demo script starts PostgreSQL, a local Ethereum-compatible chain (anvil)
-with the vault deployed on it, the Fedwire simulator and the Tessera service.
-It then uses the public API to walk through the main scenarios and prints what
-happens. Some of its output:
-
-```
-== Send a $1,250.00 wire; the client retries the same request (same Idempotency-Key)
-first: pay_01m97rdr4m1grd011vtmmqnyxv   retry: pay_01m97rdr4m1grd011vtmmqnyxv
-{"code":"idempotency_key_reused", ...}                     # same key, different body: 409
-{"status":"completed","rail_reference":"20261207TSRASIM1000002",
- "trail":["created","screening","approved","submitting","submitted","completed"]}
-
-== The Fed loses every response: the wire goes out but we never hear back
-pay_01m97rdwaz6sxthchjbzb06v1e is 'unknown': money may have moved. Tessera does not resend; it asks the Fed (pacs.028).
-[... {"to":"unknown","actor":"submitter"},{"to":"submitted","actor":"recovery"},{"to":"completed","actor":"recovery"}]
-Fed statement debits for pay_01m97rdwaz6sxthchjbzb06v1e: 1
-```
-
-To run the service by itself:
+## Running the pieces yourself
 
 ```bash
-docker compose up -d --wait                                 # PostgreSQL
-cargo run -p fedsim &                                       # Fedwire simulator on port 8081
-TESSERA_FEDWIRE_HOURS=always_open cargo run -p api          # API and workers on port 8080
-curl -s -XPOST localhost:8080/internal/clients -H 'authorization: Bearer dev-admin-token' \
+docker compose up -d --wait                         # PostgreSQL on 127.0.0.1:5432
+cp .env.example .env                                # then edit; it is ignored by git
+cargo run -p fedsim &                               # Fedwire simulator on port 8081
+TESSERA_ADMIN_TOKEN=dev-admin-token-01 TESSERA_FEDWIRE_HOURS=always_open \
+  TESSERA_DEMO_REVIEWERS=on cargo run -p api        # API and workers on port 8080
+curl -s -XPOST localhost:8080/internal/clients \
+  -H 'authorization: Bearer dev-admin-token-01' -H 'idempotency-key: onboard-1' \
   -H 'content-type: application/json' -d '{"name":"Northwind"}'
 ```
 
-`TESSERA_FEDWIRE_HOURS=always_open` lets wires go out at any time of day. By
-default Tessera follows real Fedwire hours and holds wires that miss the 6 pm
-Eastern cutoff until the next business day.
+`TESSERA_DEMO_REVIEWERS=on` lets reviewers name themselves in requests made
+with the admin token; anywhere else, give each reviewer a token in
+`TESSERA_REVIEWER_TOKENS`. `TESSERA_FEDWIRE_HOURS=always_open` lets wires go
+out at any hour. By default
+Tessera follows Fedwire hours and holds wires that miss the cutoff until the
+next business day. Set `TESSERA_DASHBOARD=on` to serve the dashboard at
+`/dashboard`.
 
-## The API
+Tests:
 
-The API follows common conventions for payment APIs. Amounts are whole
-numbers of cents. IDs have a prefix that says what they are (`acct_`, `pay_`,
-`txn_`, `evt_`, `inb_`). Errors are JSON objects that name the parameter that
-was wrong. Lists use cursor pagination. Every response carries a
-`Tessera-Version` header and a `Request-Id` header.
-
-| Endpoint | What it does |
-|---|---|
-| `POST /v1/payments` | Creates a payment. Requires an `Idempotency-Key` header. Returns `202` with the payment. Sending the same key again returns the stored response with `Idempotent-Replayed: true`. Reusing a key with a different body returns `409`. Not enough money returns `402`, and that answer is stored too. |
-| `GET /v1/payments/{id}?expand[]=events` | Returns the payment with its full history: each status it moved through, who moved it, and why. |
-| `GET /v1/payments`, `POST /v1/payments/{id}/cancel` | Lists payments. Cancelling works only before the payment has been handed to a bank or the chain. |
-| `GET /v1/balance`, `GET /v1/balance_transactions` | The available and held balance, and the ledger entries behind them. |
-| `GET /v1/events` | Every change as an event. Events are also sent to the client's webhook, at least once, signed with `Tessera-Signature: t=...,v1=<hmac-sha256>`. |
-| `POST /internal/fedwire/inbound` | Where the Fed delivers an incoming wire (pacs.008). |
-| `GET /internal/review_queue`, `POST /internal/payments/{id}/review` | Payments waiting for a compliance decision, and the decision itself, recorded with the reviewer's name. |
-| `GET /internal/invariants`, `GET /internal/reconciliation` | Runs the consistency checks described below. |
-
-## How the guarantees are enforced
-
-| Guarantee | How |
-|---|---|
-| Money is conserved | Every movement of money is a journal whose entries add up to zero in each currency. The Rust code refuses to build a journal that does not, and PostgreSQL checks it again when the transaction commits. |
-| History cannot be edited | The ledger and audit tables only accept inserts; database triggers reject updates and deletes. Mistakes are corrected with new, compensating journals. |
-| No overdrafts | The balance check and the hold on the funds happen in one database transaction while the balance row is locked. In a test, 50 simultaneous $30 payments against a $1,000 balance result in exactly 33 accepted payments. |
-| A request is processed once | The idempotency key is saved in the same transaction as the payment, together with the response. In a test, 20 simultaneous retries with one key create one payment. |
-| A payment is sent once | Tessera records that a payment is being sent before it sends it. If it crashes or gets no answer, it marks the payment as unknown, and a recovery job asks the bank about it using the payment's message ID, which never changes. It sends again only if the bank says it never received the message, and then with the same ID. |
-| No double payment on chain | The vault contract records each message ID it pays and refuses to pay the same ID twice. |
-| Each rail's finality is respected | A Fedwire payment is final when the Fed accepts it. A USDC payment counts as complete only after a set number of block confirmations. Until then the money sits in a clearing account. |
-| Fedwire calendar | Business days, Federal Reserve holidays, the 6 pm Eastern customer cutoff and value dates are handled. A wire that misses the cutoff waits for the next business day. |
-| Compliance checks | Beneficiary names are screened against a sanctions list (in the OFAC SDN format), allowing for reordered names, misspellings and company suffixes. Wallet addresses are checked too. Any match, or any amount above the client's threshold, goes to a person for review. |
-| The books match the outside world | Eight consistency checks run continuously. Reconciliation compares the ledger line by line with the Fed's statement and with the vault's balance on chain. |
-
-## Testing
-
-| Layer | What it shows |
-|---|---|
-| Unit and property tests (`proptest`) | A journal can be built only if it balances; arithmetic never overflows silently; random walks through the payment states never resend a payment whose outcome is unknown. |
-| Simulation (`crates/sim`) | 50,000 payments with lost answers, refused connections, rejections, crashes between sending and recording, and client retries. Each run uses a seed, so a failure can be reproduced exactly. |
-| Failure test against PostgreSQL (`crates/api/tests/chaos_pg.rs`) | Runs the real service code with three workers in parallel, clients retrying, deposits arriving, an unreliable bank and crashes. Every payment must finish, every check must pass, and the bank's records must match the ledger exactly. When a bug is planted on purpose (treating a timeout as a failure), the test catches it. |
-| End to end over HTTP (`http_e2e.rs`) | The API, the workers and the Fedwire simulator running on real network ports. |
-| Against a real chain (`crates/rails/tests/base_anvil.rs`) | The USDC payment code against the compiled vault on a local chain: a payout, confirmations, a refused duplicate, ten payouts at once, and pausing. |
-| Contract: Foundry | Fuzz tests with 1,000 random inputs each, and a test that runs random sequences of calls and checks the vault's rules after each one. |
-| Contract: Halmos | Checks the vault's rules for every possible input in each scenario, using symbolic execution. |
-| Contract: mutation check | `contracts/mutation-check.sh` plants known bugs in the vault one at a time and confirms the tests catch each of them. |
-| Contract: Certora | Formal rules checked over every reachable state of the vault (`contracts/certora/`). |
+```bash
+export DATABASE_URL=postgres://tessera:tessera@localhost:5432/tessera
+(cd contracts && forge build)
+TESSERA_REQUIRE_DB=1 TESSERA_REQUIRE_CHAIN=1 cargo test --workspace --all-features
+cd contracts && forge test
+```
 
 ## Repository layout
 
 ```
 crates/
   ledger-core/  money, IDs, journals, the payment state machine and posting rules (no I/O)
-  rails/        Fedwire over HTTP with ISO 20022 messages and its calendar; USDC through the vault
-  screening/    loading the sanctions list and matching names
-  store/        PostgreSQL: ledger, payments, idempotency, incoming transfers, events, checks
-  api/          the HTTP API, background workers and reconciliation
+  store/        PostgreSQL: ledger, payments, idempotency, incoming money, events, checks
+  rails/        Fedwire (ISO 20022) and its calendar; USDC through the vault
+  screening/    sanctions list loading and name matching
+  api/          HTTP API, workers, reconciliation, webhooks, metrics, dashboard
   fedsim/       the Fedwire simulator
   sim/          the in-memory failure simulation
-contracts/      the PayoutVault contract with its tests, Halmos checks, Certora rules and deploy script
-migrations/     the database schema
-docs/           design notes, decision records, testing notes and roadmap
+contracts/      PayoutVault, its tests, Halmos checks, Certora rules, deploy script
+migrations/     database schema
+scripts/        local demo, testnet setup and testnet demo
+docs/           documentation
 ```
 
-## Design
-
-The design is described in [docs/design.md](docs/design.md), and the main
-decisions are explained in [docs/adr](docs/adr). The system is one service
-with one PostgreSQL database. Background work runs in workers that take jobs
-from the database. Message queues, separate microservices and Kubernetes were
-left out on purpose, because each extra system has to be secured and operated,
-and this design does not need them yet.
-
-## Using USDC on Base Sepolia (testnet)
-
-```bash
-cd contracts
-USDC=0x036CbD53842c5426634e7929541eC2318f3dCF7e OWNER=0x... OPERATOR=0x... GUARDIAN=0x... \
-DAILY_LIMIT=1000000000000 forge script script/Deploy.s.sol:Deploy \
-  --rpc-url $BASE_SEPOLIA_RPC_URL --broadcast --private-key $DEPLOYER_KEY
-```
-
-Then send testnet USDC to the vault (Circle runs a faucet), record that amount
-in the ledger with `POST /internal/treasury/usdc`, and start the service with
-`BASE_RPC_URL`, `PAYOUT_VAULT_ADDRESS` and `OPERATOR_PRIVATE_KEY` set. Check
-the USDC contract address against Circle's documentation before using it.
+The system is one service with one PostgreSQL database, and background work
+runs in workers that take jobs from the database. Message queues, separate
+microservices and Kubernetes are left out on purpose: each extra system has to
+be secured and operated, and this design does not need them yet.
 
 This is a testnet project. It has not had a professional security audit and
 must not be used with real money.

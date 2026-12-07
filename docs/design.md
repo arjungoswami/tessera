@@ -35,6 +35,8 @@ to zero per currency. Sign convention: positive = debit, negative = credit.
 | `usdc_conversion` | USD/USDC 1:1 position (two currencies, each leg balanced) | n/a |
 | `suspense` | Unmatched inbound funds | n/a |
 | `equity` | Owners' capital; source of the USDC float | credit |
+| `usdc_deposits` | USDC sitting at client deposit addresses | debit |
+| `fees` | Sub-cent USDC dust from deposits | credit |
 
 Each account has two buckets, `available` and `held`. Accepting a payment moves
 funds from available to held, which is how overdrafts are prevented.
@@ -56,17 +58,20 @@ Which journals each payment transition posts is decided in one place,
 | -> `completed` (USDC) | in-flight -> conversion (USD); conversion -> treasury (USDC) |
 | -> `canceled` / `blocked` / `rejected` before acceptance | client held -> client available |
 | `submitted` -> `rejected` | in-flight -> client available |
+| `completed` -> `returned` | Fed reserves (or USDC treasury via conversion) -> client available |
 
 ## Payment state machine
 
 ```
-created → screening → approved → submitting → submitted → completed
-              ↓                       │            └→ rejected (hold released)
-        manual_review                 ├→ rejected
-          ↓       ↓                   └→ unknown → submitted | completed | rejected
-      approved  blocked
-created | screening | manual_review | approved → canceled
+created → screening → approved → submitting → submitted → completed → returned
+              ↓          ↑  ↓            │            └→ rejected (hold released)
+        manual_review ───┘  │            ├→ rejected
+              ↓   ↑─────────┘            └→ unknown → submitted | completed | rejected
+           blocked   (destination blocked after approval)
+created | screening | approved → canceled
 ```
+
+A diagram of the same machine is in [architecture.md](architecture.md).
 
 - Transitions only move forward; the allowed edges are listed in one function.
 - `submitting` is written **before** calling the rail, so a crash at any point
@@ -111,7 +116,9 @@ The ledger and state machine are the same; submission and finality differ.
 - A payout is `completed` only after the configured confirmation depth.
 - The vault also caps daily outflow and can be paused by a guardian, which
   limits the damage from a compromised operator key.
-- Reconciliation compares the vault's `totalPaid` and balance against the ledger.
+- Reconciliation compares the vault's `totalPaid` (since the ledger started)
+  and balance against the ledger. A read that fails (for example a rate
+  limited RPC) is reported as "unavailable", never as a match or a break.
 - Pause, daily limit and an underfunded vault are "try later", not rejections:
   the client's money stays held until the vault can pay.
 
@@ -121,8 +128,27 @@ The ledger and state machine are the same; submission and finality differ.
   number to a client and screen the originator. Clear: credit available.
   Potential match: credit held, pending review. Unmatched: `suspense`, until
   ops assigns it. Redelivery of the same IMAD is a no-op.
-- **USDC (planned):** per-client deposit addresses; an indexer credits after
-  finality; source addresses screened.
+- **USDC:** each client gets a deposit address. A worker reads USDC transfer
+  logs in block ranges (`BASE_LOG_CHUNK_BLOCKS`, small enough for free RPC
+  tiers), credits each deposit once it is final, and keys it by transaction
+  and log position so overlapping scans never credit twice. Dust below one
+  cent goes to `fees`. The sender address is screened.
+- **Returns:** a reviewer can send a held or unmatched wire back (pacs.004).
+  The money stays held until the Fed settles the return. A wire we sent that
+  the receiving bank returns moves the payment to `returned` and refunds the
+  client.
+
+## Controls
+
+- Manual review for screening hits and amounts over a client's threshold.
+- Two different reviewers at or above `TESSERA_DUAL_CONTROL_CENTS` for
+  approving a payment, releasing held money and assigning suspense money.
+  Reviewers authenticate with their own tokens, and approvals count only for
+  the same decision and review round (ADR 0009).
+- Account freezes (recorded with the reviewer's name), API key rotation, and
+  payees (counterparties) that compliance can block.
+- The vault's owner is a 2-of-3 Safe; the operator key can only pay out
+  within the daily limit (ADR 0010).
 
 ## Concurrency
 
@@ -157,5 +183,7 @@ serial processing or split sub-balances; measure before doing either.
 | Rail rejects | Compensating journal releases the hold |
 | Two payments race for the same funds | Row lock; the second fails the funds check |
 | Ledger vs rail mismatch | Reconciliation break → alert; fixed by compensating journal |
-| Operator key compromised (USDC) | Daily limit caps loss; guardian pauses the vault |
+| Operator key compromised (USDC) | Daily limit caps loss; guardian pauses the vault; the Safe owners rotate the operator |
+| A stuck USDC transaction | Replaced at the same nonce with a higher fee, only if this payment owns that nonce |
+| A reviewer tries to approve twice | Counted once; the second approval must come from a different reviewer token |
 | Primary DB lost | Synchronous replica promoted via quorum; in-doubt payments reconciled first |
