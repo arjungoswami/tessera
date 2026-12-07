@@ -1,0 +1,21 @@
+# Local development: Postgres only. The service applies migrations itself on
+# startup (sqlx), and tests create a fresh database per test.
+services:
+  postgres:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: tessera
+      POSTGRES_PASSWORD: tessera   # local development only
+      POSTGRES_DB: tessera
+    ports:
+      - "5432:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U tessera"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+volumes:
+  pgdata:

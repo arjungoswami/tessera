@@ -1,0 +1,16 @@
+[package]
+name = "ledger-core"
+description = "Domain types for the ledger: money, typed IDs, double-entry journals, payment state machine."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
+
+[lints]
+workspace = true

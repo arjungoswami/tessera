@@ -1,0 +1,95 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  rust:
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17
+        env:
+          POSTGRES_USER: tessera
+          POSTGRES_PASSWORD: tessera
+          POSTGRES_DB: tessera
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U tessera" --health-interval 2s
+          --health-timeout 3s --health-retries 30
+    env:
+      DATABASE_URL: postgres://tessera:tessera@localhost:5432/tessera
+      TESSERA_REQUIRE_DB: "1"
+      TESSERA_REQUIRE_CHAIN: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+      - uses: foundry-rs/foundry-toolchain@v1
+      - name: Contract artifacts (for the on-chain rail test)
+        run: forge build
+        working-directory: contracts
+      - run: cargo fmt --all -- --check
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - name: Tests (unit, property, Postgres, HTTP end to end, anvil)
+        run: cargo test --workspace --all-features
+      - name: Deterministic chaos simulation (must report 0 violations)
+        run: cargo run --release -p sim -- --payments 50000
+      - name: Naive retry must be caught (harness self-test)
+        run: "! cargo run --release -p sim -- --naive-retry"
+
+  contracts:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: contracts
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: recursive
+      - uses: foundry-rs/foundry-toolchain@v1
+      - run: forge fmt --check
+      - run: forge build --sizes
+      - run: forge test -vvv
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install halmos
+      - name: Halmos symbolic tests
+        run: halmos --contract PayoutVaultSymbolicTest
+      - name: Mutation check (every planted bug must be caught)
+        run: WITH_HALMOS=1 ./mutation-check.sh
+
+  certora:
+    # Runs only where a Certora key is configured as a repository secret.
+    runs-on: ubuntu-latest
+    env:
+      CERTORAKEY: ${{ secrets.CERTORAKEY }}
+    defaults:
+      run:
+        working-directory: contracts
+    steps:
+      - uses: actions/checkout@v4
+        if: env.CERTORAKEY != ''
+      - uses: actions/setup-python@v5
+        if: env.CERTORAKEY != ''
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-java@v4
+        if: env.CERTORAKEY != ''
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Install solc 0.8.26 and the Certora CLI
+        if: env.CERTORAKEY != ''
+        run: |
+          pip install certora-cli solc-select
+          solc-select install 0.8.26 && solc-select use 0.8.26
+      - name: Certora prover
+        if: env.CERTORAKEY != ''
+        run: certoraRun certora/PayoutVault.conf --wait_for_results all

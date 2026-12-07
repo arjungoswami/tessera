@@ -1,0 +1,32 @@
+[package]
+name = "rails"
+description = "Rail adapters: Fedwire (ISO 20022 over HTTP, plus an in-memory simulator) and USDC on Base."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# Live USDC rail through the PayoutVault contract (pulls in alloy).
+base = ["dep:alloy", "dep:tokio"]
+
+[dependencies]
+ledger-core = { path = "../ledger-core" }
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rand.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+chrono-tz = "0.10"
+quick-xml = { version = "0.38", features = ["serialize"] }
+reqwest.workspace = true
+uuid = { version = "1", features = ["v5"] }
+alloy = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+tokio.workspace = true
+
+[lints]
+workspace = true

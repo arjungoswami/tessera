@@ -1,0 +1,16 @@
+[package]
+name = "screening"
+description = "Sanctions screening: SDN-format list loading, fuzzy name matching, wallet address checks."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+csv = "1"
+deunicode = "1"
+strsim = "0.11"
+thiserror.workspace = true
+serde.workspace = true
+
+[lints]
+workspace = true
