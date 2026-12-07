@@ -5,6 +5,7 @@ import {Test} from "forge-std/Test.sol";
 import {PayoutVault} from "../src/PayoutVault.sol";
 import {IERC20} from "../src/interfaces/IERC20.sol";
 import {MockUSDC} from "./mocks/MockUSDC.sol";
+import {FalseToken} from "./mocks/FalseToken.sol";
 
 /// Unit and fuzz tests. Fuzz tests (`testFuzz_*`) run 1000 random inputs each.
 contract PayoutVaultTest is Test {
@@ -25,7 +26,7 @@ contract PayoutVaultTest is Test {
     }
 
     function _validRecipient(address to) internal view returns (bool) {
-        return to != address(0) && to != address(vault);
+        return to != address(0) && to != address(vault) && to != address(usdc);
     }
 
     // ---- exactly-once ----
@@ -147,5 +148,96 @@ contract PayoutVaultTest is Test {
         vault.payout(keccak256("x"), address(0xC), amount);
         assertEq(before - usdc.balanceOf(address(vault)), amount);
         assertEq(vault.totalPaid(), amount);
+    }
+
+    // ---- ownership and administration ----
+
+    function test_ownershipMovesInTwoSteps() public {
+        address next = makeAddr("next");
+        vm.prank(owner);
+        vault.transferOwnership(next);
+        assertEq(vault.owner(), owner, "nothing changes until the new owner accepts");
+        assertEq(vault.pendingOwner(), next);
+
+        vm.prank(makeAddr("stranger"));
+        vm.expectRevert(PayoutVault.NotPendingOwner.selector);
+        vault.acceptOwnership();
+
+        vm.prank(next);
+        vault.acceptOwnership();
+        assertEq(vault.owner(), next);
+        assertEq(vault.pendingOwner(), address(0));
+
+        // The old owner has no powers left.
+        vm.prank(owner);
+        vm.expectRevert(PayoutVault.NotOwner.selector);
+        vault.setDailyLimit(1);
+    }
+
+    function testFuzz_onlyOwnerAdministers(address caller) public {
+        vm.assume(caller != owner);
+        vm.startPrank(caller);
+        vm.expectRevert(PayoutVault.NotOwner.selector);
+        vault.transferOwnership(caller);
+        vm.expectRevert(PayoutVault.NotOwner.selector);
+        vault.setGuardian(caller);
+        vm.expectRevert(PayoutVault.NotOwner.selector);
+        vault.setDailyLimit(type(uint256).max);
+        vm.expectRevert(PayoutVault.NotOwner.selector);
+        vault.setOperator(caller);
+        vm.stopPrank();
+    }
+
+    function testFuzz_onlyGuardianOrOwnerPauses(address caller) public {
+        vm.assume(caller != owner && caller != guardian);
+        vm.prank(caller);
+        vm.expectRevert(PayoutVault.NotGuardianOrOwner.selector);
+        vault.pause();
+        assertFalse(vault.paused());
+    }
+
+    // ---- recipients and token ----
+
+    function test_refusesVaultAndTokenAsRecipient() public {
+        vm.startPrank(operator);
+        vm.expectRevert(PayoutVault.InvalidRecipient.selector);
+        vault.payout(keccak256("v"), address(vault), 1);
+        vm.expectRevert(PayoutVault.InvalidRecipient.selector);
+        vault.payout(keccak256("t"), address(usdc), 1);
+        vm.stopPrank();
+        assertEq(vault.totalPaid(), 0);
+    }
+
+    function test_constructorRefusesTokenWithoutCode() public {
+        vm.expectRevert(PayoutVault.NotAContract.selector);
+        new PayoutVault(IERC20(makeAddr("not-a-token")), owner, operator, guardian, LIMIT);
+    }
+
+    function test_tokenReturningFalseIsAFailedPayout() public {
+        FalseToken bad = new FalseToken();
+        PayoutVault v = new PayoutVault(IERC20(address(bad)), owner, operator, guardian, LIMIT);
+        vm.prank(operator);
+        vm.expectRevert(PayoutVault.TransferFailed.selector);
+        v.payout(keccak256("x"), address(0xBEEF), 1);
+        assertFalse(v.executed(keccak256("x")), "a failed payout must not use up the message ID");
+        assertEq(v.totalPaid(), 0);
+    }
+
+    // ---- the daily window is a calendar day ----
+
+    function test_limitIsPerCalendarDay() public {
+        uint256 dayStart = (block.timestamp / 1 days + 1) * 1 days;
+        vm.warp(dayStart + 1);
+        vm.prank(operator);
+        vault.payout(keccak256("morning"), address(0xA), LIMIT);
+        // Late the same day: still over the limit.
+        vm.warp(dayStart + 1 days - 1);
+        vm.prank(operator);
+        vm.expectRevert(abi.encodeWithSelector(PayoutVault.DailyLimitExceeded.selector, 1, 0));
+        vault.payout(keccak256("evening"), address(0xA), 1);
+        // The next day the limit is available again.
+        vm.warp(dayStart + 1 days);
+        vm.prank(operator);
+        vault.payout(keccak256("next day"), address(0xA), 1);
     }
 }

@@ -1,11 +1,14 @@
-//! Payments: idempotent creation, state transitions and work claiming.
+//! Payments: idempotent creation, state transitions, reviews and work claiming.
 
+use crate::idempotency::{IdemRequest, IdemStart, Stored};
 use crate::ledger::{lock_client_available, post_journal};
-use crate::model::{error_json, Client, Failure, List, NewPayment, Payment, PaymentEvent};
+use crate::model::{
+    error_json, Approval, Client, Direction, Failure, List, NewPayment, Payment, PaymentEvent,
+};
 use crate::{new_journal_id, new_payment_id, Result, Store, StoreError, Tx};
 use chrono::{DateTime, NaiveDate, Utc};
 use ledger_core::posting::{self, Legs};
-use ledger_core::{AccountId, Currency, Money, PaymentId, PaymentStatus, Rail};
+use ledger_core::{AccountId, Currency, Money, PaymentId, PaymentStatus, Rail, TransitionError};
 use rails::{message_id_for, Beneficiary};
 use serde_json::Value;
 use sqlx::postgres::PgRow;
@@ -14,25 +17,8 @@ use sqlx::Row;
 
 const COLS: &str = "id, client_id, rail, amount, beneficiary, description, metadata, status, \
                     message_id, rail_ref, failure_code, failure_message, value_date, attempts, \
+                    version, counterparty_id, return_ref, \
                     extract(epoch from created_at)::bigint AS created, updated_at";
-
-/// What identifies a request for idempotency purposes.
-#[derive(Debug, Clone, Copy)]
-pub struct IdemRequest<'a> {
-    pub key: &'a str,
-    pub method: &'a str,
-    pub path: &'a str,
-    /// sha256 of the canonical request body.
-    pub hash: &'a str,
-}
-
-/// The response for an idempotent request, fresh or replayed.
-#[derive(Debug, Clone)]
-pub struct Stored {
-    pub status: u16,
-    pub body: Value,
-    pub replayed: bool,
-}
 
 /// Optional field updates that ride along with a transition.
 #[derive(Debug, Clone, Default)]
@@ -42,6 +28,28 @@ pub struct Patch {
     pub value_date: Option<NaiveDate>,
     /// When a worker should next look at the payment (defaults to now).
     pub next_attempt_at: Option<DateTime<Utc>>,
+    /// Only apply if the payment is still at this version (`If-Match`).
+    pub if_version: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReviewDecision {
+    Approve,
+    Block,
+}
+
+/// A reviewer's decision on a payment in manual review.
+#[derive(Debug, Clone)]
+pub struct Review<'a> {
+    pub decision: ReviewDecision,
+    pub reviewer: &'a str,
+    pub note: Option<&'a str>,
+    /// Approvals at or above this many cents need two different reviewers.
+    pub dual_control_threshold: i64,
+    /// Value date to set on approval (Fedwire).
+    pub approved_value_date: Option<NaiveDate>,
+    /// Only apply if the payment is still at this version (`If-Match`).
+    pub if_version: Option<i64>,
 }
 
 fn payment_from_row(r: &PgRow) -> Result<Payment> {
@@ -64,6 +72,8 @@ fn payment_from_row(r: &PgRow) -> Result<Payment> {
         description: r.try_get("description")?,
         metadata: r.try_get("metadata")?,
         rail_reference: r.try_get("rail_ref")?,
+        counterparty: r.try_get("counterparty_id")?,
+        return_reference: r.try_get("return_ref")?,
         failure: code.map(|code| Failure {
             code,
             message: message.unwrap_or_default(),
@@ -71,9 +81,11 @@ fn payment_from_row(r: &PgRow) -> Result<Payment> {
         value_date: r.try_get("value_date")?,
         created: r.try_get("created")?,
         events: None,
+        approvals: None,
         client: AccountId::parse(&client).ok_or_else(|| corrupt("client id", &client))?,
         message_id: r.try_get("message_id")?,
         attempts: r.try_get("attempts")?,
+        version: r.try_get("version")?,
         updated_at: r.try_get("updated_at")?,
     })
 }
@@ -82,14 +94,14 @@ fn to_json<T: serde::Serialize>(v: &T) -> Result<Value> {
     serde_json::to_value(v).map_err(|e| StoreError::Invalid(e.to_string()))
 }
 
-async fn insert_outbox(
+pub(crate) async fn insert_outbox(
     tx: &mut Tx<'_>,
-    client: &AccountId,
+    client: Option<&str>,
     topic: &str,
     payload: &Value,
 ) -> Result<()> {
     sqlx::query("INSERT INTO outbox (client_id, topic, payload) VALUES ($1, $2, $3)")
-        .bind(client.as_str())
+        .bind(client)
         .bind(topic)
         .bind(payload)
         .execute(&mut **tx)
@@ -119,40 +131,141 @@ async fn insert_event(
     Ok(())
 }
 
+/// Record one reviewer's approval (once per reviewer) and return every
+/// approval for the same
+/// subject, action and round. Only those count toward dual control:
+/// approvals given for a different action, or in an earlier review of the
+/// same payment, do not.
+pub(crate) async fn approve(
+    tx: &mut Tx<'_>,
+    subject: &str,
+    action: &str,
+    round: i32,
+    reviewer: &str,
+    note: Option<&str>,
+) -> Result<(bool, Vec<Approval>)> {
+    let inserted = sqlx::query(
+        "INSERT INTO approvals (subject_id, action, round, reviewer, note) VALUES ($1, $2, $3, $4, $5)
+         ON CONFLICT (subject_id, action, round, reviewer) DO NOTHING",
+    )
+    .bind(subject)
+    .bind(action)
+    .bind(round)
+    .bind(reviewer)
+    .bind(note)
+    .execute(&mut **tx)
+    .await?
+    .rows_affected()
+        > 0;
+    let given = approvals(tx, subject)
+        .await?
+        .into_iter()
+        .filter(|a| a.action == action && a.round == round)
+        .collect();
+    Ok((inserted, given))
+}
+
+/// How many times a payment has entered manual review from another state
+/// (the current round). Events within review, such as a first approval, do
+/// not start a new round.
+async fn review_round(tx: &mut Tx<'_>, payment: &str) -> Result<i32> {
+    let n: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM payment_events WHERE payment_id = $1 AND to_status = 'manual_review'
+         AND from_status IS DISTINCT FROM 'manual_review'",
+    )
+    .bind(payment)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(i32::try_from(n).unwrap_or(i32::MAX))
+}
+
+pub(crate) async fn approvals(tx: &mut Tx<'_>, subject: &str) -> Result<Vec<Approval>> {
+    let rows = sqlx::query(
+        "SELECT action, round, reviewer, note, extract(epoch from at)::bigint AS at
+         FROM approvals WHERE subject_id = $1 ORDER BY id",
+    )
+    .bind(subject)
+    .fetch_all(&mut **tx)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            Ok(Approval {
+                action: r.try_get("action")?,
+                round: r.try_get("round")?,
+                reviewer: r.try_get("reviewer")?,
+                note: r.try_get("note")?,
+                at: r.try_get("at")?,
+            })
+        })
+        .collect()
+}
+
 impl Store {
     /// `POST /v1/payments`.
     ///
     /// One transaction: claim the idempotency key, lock the client's
     /// available balance, check funds, post the hold, insert the payment, its
-    /// audit event and its outbox event, and store the response.
-    ///
-    /// A concurrent request with the same key blocks on the key's primary
-    /// key until this commits, then replays the stored response. A different
-    /// body under the same key is a conflict. An insufficient-funds decline
-    /// is stored too, so a retry gets the same answer instead of a surprise.
+    /// audit event and its outbox event, and store the response. An
+    /// insufficient-funds decline is stored too, so a retry gets the same
+    /// answer instead of a surprise.
     pub async fn create_payment(
         &self,
         client: &Client,
         idem: IdemRequest<'_>,
         req: &NewPayment,
     ) -> Result<Stored> {
-        let mut tx = self.begin().await?;
-        let claimed = sqlx::query(
-            "INSERT INTO idempotency_keys (client_id, key, request_method, request_path, request_hash)
-             VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING",
-        )
-        .bind(client.id.as_str())
-        .bind(idem.key)
-        .bind(idem.method)
-        .bind(idem.path)
-        .bind(idem.hash)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected()
-            == 1;
-        if !claimed {
-            tx.rollback().await?;
-            return self.replay(client, idem).await;
+        let mut tx = match self.idem_begin(idem).await? {
+            IdemStart::Replay(s) => return Ok(s),
+            IdemStart::Fresh(tx) => tx,
+        };
+
+        // A counterparty must still be payable now, not just when it was saved.
+        if let Some(cp) = &req.counterparty_id {
+            let row: Option<(String, bool)> = sqlx::query_as(
+                "SELECT status, blocked FROM counterparties WHERE id = $1 AND client_id = $2 FOR SHARE",
+            )
+            .bind(cp)
+            .bind(client.id.as_str())
+            .fetch_optional(&mut *tx)
+            .await?;
+            let decline = match row {
+                Some((status, false)) if status == "active" => None,
+                Some(_) => Some((
+                    409,
+                    "counterparty_not_payable",
+                    "This counterparty is not active or is blocked.",
+                )),
+                None => Some((404, "resource_missing", "No such counterparty.")),
+            };
+            if let Some((code, kind, message)) = decline {
+                let body = error_json("invalid_request_error", kind, message, Some("counterparty"));
+                Store::idem_finish(&mut tx, idem, code, &body).await?;
+                tx.commit().await?;
+                return Ok(Stored {
+                    status: code,
+                    body,
+                    replayed: false,
+                });
+            }
+        } else if self
+            .destination_blocked(&mut tx, &client.id, &req.beneficiary)
+            .await?
+        {
+            // The same destination is saved as a blocked or unapproved
+            // counterparty: typing its details inline must not get around that.
+            let body = error_json(
+                "invalid_request_error",
+                "counterparty_not_payable",
+                "This destination is saved as a counterparty that is blocked or not yet approved.",
+                Some("beneficiary"),
+            );
+            Store::idem_finish(&mut tx, idem, 409, &body).await?;
+            tx.commit().await?;
+            return Ok(Stored {
+                status: 409,
+                body,
+                replayed: false,
+            });
         }
 
         let available = lock_client_available(&mut tx, &client.id).await?;
@@ -167,7 +280,7 @@ impl Store {
                 ),
                 Some("amount"),
             );
-            finish_idem(&mut tx, client, idem.key, 402, &body).await?;
+            Store::idem_finish(&mut tx, idem, 402, &body).await?;
             tx.commit().await?;
             return Ok(Stored {
                 status: 402,
@@ -188,8 +301,8 @@ impl Store {
             new_journal_id(),
         )?;
         sqlx::query(
-            "INSERT INTO payments (id, client_id, rail, amount, currency, beneficiary, description, metadata, status, message_id)
-             VALUES ($1, $2, $3, $4, 'USD', $5, $6, $7, 'created', $8)",
+            "INSERT INTO payments (id, client_id, rail, amount, currency, beneficiary, description, metadata, status, message_id, counterparty_id)
+             VALUES ($1, $2, $3, $4, 'USD', $5, $6, $7, 'created', $8, $9)",
         )
         .bind(id.as_str())
         .bind(client.id.as_str())
@@ -199,48 +312,21 @@ impl Store {
         .bind(&req.description)
         .bind(&req.metadata)
         .bind(message_id_for(&id))
+        .bind(&req.counterparty_id)
         .execute(&mut *tx)
         .await?;
         post_journal(&mut tx, &hold).await?;
         insert_event(&mut tx, &id, None, PaymentStatus::Created, "api", None).await?;
         let payment = load(&mut tx, &id, None, false).await?;
         let body = to_json(&payment)?;
-        insert_outbox(&mut tx, &client.id, "payment.created", &body).await?;
-        finish_idem(&mut tx, client, idem.key, 202, &body).await?;
+        insert_outbox(&mut tx, Some(client.id.as_str()), "payment.created", &body).await?;
+        Store::idem_finish(&mut tx, idem, 202, &body).await?;
         tx.commit().await?;
         Ok(Stored {
             status: 202,
             body,
             replayed: false,
         })
-    }
-
-    async fn replay(&self, client: &Client, idem: IdemRequest<'_>) -> Result<Stored> {
-        let row = sqlx::query(
-            "SELECT request_method, request_path, request_hash, response_status, response_body
-             FROM idempotency_keys WHERE client_id = $1 AND key = $2",
-        )
-        .bind(client.id.as_str())
-        .bind(idem.key)
-        .fetch_optional(self.pool())
-        .await?
-        .ok_or(StoreError::IdempotencyInProgress)?;
-        let method: String = row.try_get("request_method")?;
-        let path: String = row.try_get("request_path")?;
-        let hash: String = row.try_get("request_hash")?;
-        if method != idem.method || path != idem.path || hash != idem.hash {
-            return Err(StoreError::IdempotencyMismatch);
-        }
-        let status: Option<i32> = row.try_get("response_status")?;
-        let body: Option<Value> = row.try_get("response_body")?;
-        match (status, body) {
-            (Some(s), Some(body)) => Ok(Stored {
-                status: u16::try_from(s).map_err(|_| StoreError::Corrupt("status".into()))?,
-                body,
-                replayed: true,
-            }),
-            _ => Err(StoreError::IdempotencyInProgress),
-        }
     }
 
     pub async fn payment(
@@ -250,30 +336,43 @@ impl Store {
         expand_events: bool,
     ) -> Result<Payment> {
         let mut tx = self.begin().await?;
-        let p = load(&mut tx, id, client, false).await?;
-        let p = if expand_events {
-            with_events(&mut tx, p).await?
-        } else {
-            p
-        };
+        let mut p = load(&mut tx, id, client, false).await?;
+        if expand_events {
+            p = with_events(&mut tx, p).await?;
+            if client.is_some() {
+                redact_compliance_notes(&mut p);
+            }
+        }
         tx.commit().await?;
         Ok(p)
     }
 
+    /// A page of a client's payments, newest first. `cursor` is
+    /// `(Older, id)` for `starting_after=id` or `(Newer, id)` for
+    /// `ending_before=id`; IDs are ULIDs, so they sort by creation time and a
+    /// payment created while paging never shifts or repeats items.
     pub async fn list_payments(
         &self,
         client: &AccountId,
         limit: usize,
-        starting_after: Option<&PaymentId>,
+        cursor: Option<(Direction, &PaymentId)>,
         status: Option<PaymentStatus>,
     ) -> Result<List<Payment>> {
+        let (dir, after) = match cursor {
+            Some((d, id)) => (d, Some(id.as_str())),
+            None => (Direction::Older, None),
+        };
+        let (cmp, order) = match dir {
+            Direction::Older => ("<", "DESC"),
+            Direction::Newer => (">", "ASC"),
+        };
         let rows = sqlx::query(&format!(
             "SELECT {COLS} FROM payments
-             WHERE client_id = $1 AND ($2::text IS NULL OR id < $2) AND ($3::text IS NULL OR status = $3)
-             ORDER BY id DESC LIMIT $4"
+             WHERE client_id = $1 AND ($2::text IS NULL OR id {cmp} $2) AND ($3::text IS NULL OR status = $3)
+             ORDER BY id {order} LIMIT $4"
         ))
         .bind(client.as_str())
-        .bind(starting_after.map(|p| p.as_str()))
+        .bind(after)
         .bind(status.map(PaymentStatus::as_str))
         .bind(limit as i64 + 1)
         .fetch_all(self.pool())
@@ -282,7 +381,7 @@ impl Store {
             .iter()
             .map(payment_from_row)
             .collect::<Result<Vec<_>>>()?;
-        Ok(List::page(data, limit))
+        Ok(List::page(data, limit, dir))
     }
 
     /// Payments waiting for a human decision (all clients).
@@ -296,7 +395,9 @@ impl Store {
         let mut out = Vec::new();
         let mut tx = self.begin().await?;
         for r in &rows {
-            out.push(with_events(&mut tx, payment_from_row(r)?).await?);
+            let mut p = with_events(&mut tx, payment_from_row(r)?).await?;
+            p.approvals = Some(approvals(&mut tx, p.id.as_str()).await?);
+            out.push(p);
         }
         tx.commit().await?;
         Ok(out)
@@ -317,6 +418,11 @@ impl Store {
         patch: &Patch,
     ) -> Result<Payment> {
         let p = load(tx, id, None, true).await?;
+        if let Some(v) = patch.if_version {
+            if v != p.version {
+                return Err(StoreError::PreconditionFailed { current: p.version });
+            }
+        }
         let from = p.status;
         from.transition(to)?;
         let journals = posting::journals_for_transition(
@@ -330,9 +436,7 @@ impl Store {
             },
             &mut new_journal_id,
         )?;
-        for j in &journals {
-            post_journal(tx, j).await?;
-        }
+        crate::ledger::post_journals(tx, &journals).await?;
         let (code, message) = match &patch.failure {
             Some((c, m)) => (Some(c.as_str()), Some(m.as_str())),
             None => (None, None),
@@ -344,6 +448,7 @@ impl Store {
                     failure_message = COALESCE($5, failure_message),
                     value_date = COALESCE($6, value_date),
                     next_attempt_at = COALESCE($7, now()),
+                    version = version + 1,
                     updated_at = now()
              WHERE id = $1",
         )
@@ -360,7 +465,7 @@ impl Store {
         let after = load(tx, id, None, false).await?;
         insert_outbox(
             tx,
-            &after.client,
+            Some(after.client.as_str()),
             &format!("payment.{}", to.as_str()),
             &to_json(&after)?,
         )
@@ -385,12 +490,22 @@ impl Store {
         Ok(p)
     }
 
-    /// Cancel a payment that has not been handed to a rail yet.
-    pub async fn cancel(&self, client: &AccountId, id: &PaymentId) -> Result<Payment> {
+    /// Cancel a payment that has not been handed to a rail yet. Canceling
+    /// an already-canceled payment returns it unchanged (a retried cancel is
+    /// not an error).
+    pub async fn cancel(
+        &self,
+        client: &AccountId,
+        id: &PaymentId,
+        if_version: Option<i64>,
+    ) -> Result<Payment> {
         let mut tx = self.begin().await?;
         let p = load(&mut tx, id, Some(client), true).await?;
+        if p.status == PaymentStatus::Canceled {
+            return Ok(p);
+        }
         if !p.status.can_transition_to(PaymentStatus::Canceled) {
-            return Err(StoreError::Transition(ledger_core::TransitionError {
+            return Err(StoreError::Transition(TransitionError {
                 from: p.status,
                 to: PaymentStatus::Canceled,
             }));
@@ -402,11 +517,119 @@ impl Store {
                 PaymentStatus::Canceled,
                 "api",
                 Some("canceled by client"),
-                &Patch::default(),
+                &Patch {
+                    if_version,
+                    ..Patch::default()
+                },
             )
             .await?;
         tx.commit().await?;
         Ok(p)
+    }
+
+    /// A compliance reviewer decides a payment held for manual review.
+    ///
+    /// - **Block** needs one reviewer (blocking is the safe direction).
+    /// - **Approve** needs `required_approvals(amount)` *different*
+    ///   reviewers (dual control for large payments). Until then the payment
+    ///   stays in review and the approval is recorded.
+    /// - Repeating a decision that already took effect returns the payment
+    ///   unchanged, so a retried review is not an error.
+    pub async fn review(&self, id: &PaymentId, r: &Review<'_>) -> Result<Payment> {
+        let Review {
+            decision,
+            reviewer,
+            note,
+            dual_control_threshold,
+            approved_value_date,
+            if_version,
+        } = *r;
+        let actor = format!("reviewer:{reviewer}");
+        let mut tx = self.begin().await?;
+        let p = load(&mut tx, id, None, true).await?;
+        if let Some(v) = if_version {
+            if v != p.version && !already_decided(&mut tx, &p, decision, reviewer).await? {
+                return Err(StoreError::PreconditionFailed { current: p.version });
+            }
+        }
+        let mut out = match (p.status, decision) {
+            (PaymentStatus::ManualReview, ReviewDecision::Block) => {
+                self.transition_in(
+                    &mut tx,
+                    id,
+                    PaymentStatus::Blocked,
+                    &actor,
+                    note,
+                    &Patch {
+                        failure: Some((
+                            "compliance_block".into(),
+                            "Blocked after compliance review.".into(),
+                        )),
+                        ..Patch::default()
+                    },
+                )
+                .await?
+            }
+            (PaymentStatus::ManualReview, ReviewDecision::Approve) => {
+                let round = review_round(&mut tx, id.as_str()).await?;
+                let (inserted, given) =
+                    approve(&mut tx, id.as_str(), "approve", round, reviewer, note).await?;
+                let required = if p.amount >= dual_control_threshold {
+                    2
+                } else {
+                    1
+                };
+                if given.len() >= required {
+                    let names: Vec<&str> = given.iter().map(|a| a.reviewer.as_str()).collect();
+                    self.transition_in(
+                        &mut tx,
+                        id,
+                        PaymentStatus::Approved,
+                        &actor,
+                        Some(&format!("approved by {}", names.join(", "))),
+                        &Patch {
+                            value_date: approved_value_date,
+                            ..Patch::default()
+                        },
+                    )
+                    .await?
+                } else if !inserted {
+                    // The same reviewer again: nothing changes, nothing is recorded.
+                    p
+                } else {
+                    insert_event(
+                        &mut tx,
+                        id,
+                        Some(p.status),
+                        p.status,
+                        &actor,
+                        Some(&format!(
+                            "approval {} of {required} recorded; a different reviewer must also approve",
+                            given.len()
+                        )),
+                    )
+                    .await?;
+                    sqlx::query("UPDATE payments SET version = version + 1 WHERE id = $1")
+                        .bind(id.as_str())
+                        .execute(&mut *tx)
+                        .await?;
+                    load(&mut tx, id, None, false).await?
+                }
+            }
+            _ if already_decided(&mut tx, &p, decision, reviewer).await? => p,
+            (from, _) => {
+                return Err(StoreError::Transition(TransitionError {
+                    from,
+                    to: match decision {
+                        ReviewDecision::Approve => PaymentStatus::Approved,
+                        ReviewDecision::Block => PaymentStatus::Blocked,
+                    },
+                }))
+            }
+        };
+        out.approvals = Some(approvals(&mut tx, id.as_str()).await?);
+        tx.commit().await?;
+        Ok(out)
     }
 
     /// Lease up to `limit` payments in any of `statuses` that are due, so
@@ -444,6 +667,104 @@ impl Store {
         rows.iter().map(payment_from_row).collect()
     }
 
+    /// Like [`Store::reschedule`], but only if the payment is still in one of
+    /// `statuses` (a late reschedule must not delay a payment that has moved on).
+    pub async fn reschedule_if(
+        &self,
+        id: &PaymentId,
+        statuses: &[PaymentStatus],
+        at: DateTime<Utc>,
+    ) -> Result<()> {
+        let names: Vec<&str> = statuses.iter().map(|s| s.as_str()).collect();
+        sqlx::query("UPDATE payments SET next_attempt_at = $2 WHERE id = $1 AND status = ANY($3)")
+            .bind(id.as_str())
+            .bind(at)
+            .bind(&names)
+            .execute(self.pool())
+            .await?;
+        Ok(())
+    }
+
+    /// The current status, with the payment row locked for the rest of `tx`.
+    pub async fn lock_status(&self, tx: &mut Tx<'_>, id: &PaymentId) -> Result<PaymentStatus> {
+        Ok(load(tx, id, None, true).await?.status)
+    }
+
+    /// Whether this client has a counterparty at the same destination that
+    /// is blocked, rejected or still under review. Used so that a blocked
+    /// destination cannot be paid by typing its details inline.
+    pub async fn destination_blocked(
+        &self,
+        tx: &mut Tx<'_>,
+        client: &AccountId,
+        beneficiary: &Beneficiary,
+    ) -> Result<bool> {
+        let key = crate::counterparties::address_key(beneficiary);
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM counterparties WHERE client_id = $1 AND address_key = $2
+                            AND (blocked OR status <> 'active'))",
+        )
+        .bind(client.as_str())
+        .bind(key)
+        .fetch_one(&mut **tx)
+        .await?)
+    }
+
+    /// Commit `approved -> submitting`, after re-checking, in the same
+    /// transaction, that the client is not frozen and the destination is not
+    /// blocked. Returns `Ok(None)` (and leaves the payment approved) if the
+    /// client is frozen; moves it back to review if the destination was
+    /// blocked after approval.
+    pub async fn begin_submission(&self, id: &PaymentId) -> Result<Option<Payment>> {
+        let mut tx = self.begin().await?;
+        let p = load(&mut tx, id, None, true).await?;
+        if p.status != PaymentStatus::Approved {
+            return Ok(None);
+        }
+        let frozen: bool = sqlx::query_scalar("SELECT frozen FROM clients WHERE id = $1 FOR SHARE")
+            .bind(p.client.as_str())
+            .fetch_one(&mut *tx)
+            .await?;
+        if frozen {
+            sqlx::query(
+                "UPDATE payments SET next_attempt_at = now() + interval '60 seconds' WHERE id = $1",
+            )
+            .bind(id.as_str())
+            .execute(&mut *tx)
+            .await?;
+            tx.commit().await?;
+            return Ok(None);
+        }
+        if self
+            .destination_blocked(&mut tx, &p.client, &p.beneficiary)
+            .await?
+        {
+            self.transition_in(
+                &mut tx,
+                id,
+                PaymentStatus::ManualReview,
+                "submitter",
+                Some("the destination was blocked after this payment was approved"),
+                &Patch::default(),
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(None);
+        }
+        let out = self
+            .transition_in(
+                &mut tx,
+                id,
+                PaymentStatus::Submitting,
+                "submitter",
+                None,
+                &Patch::default(),
+            )
+            .await?;
+        tx.commit().await?;
+        Ok(Some(out))
+    }
+
     /// Push a payment's next attempt out without changing its status
     /// (backoff, or waiting for the Fedwire window to open).
     pub async fn reschedule(
@@ -464,24 +785,134 @@ impl Store {
     }
 }
 
-async fn finish_idem(
+impl Store {
+    /// The beneficiary's bank returned a settled payment (an inbound pacs.004
+    /// linked to our original message ID). Full returns only; a repeat
+    /// delivery of the same return is a no-op. Returns the payment and
+    /// whether this was a duplicate.
+    ///
+    /// The money goes back to the client's available balance even if the
+    /// account is frozen: it is the client's own money coming back, not new
+    /// money from a third party, and a frozen account cannot spend it.
+    pub async fn payment_returned(
+        &self,
+        original_message_id: &str,
+        return_imad: &str,
+        amount: i64,
+        reason: &str,
+    ) -> Result<(Payment, bool)> {
+        let mut tx = self.begin().await?;
+        let id: Option<String> =
+            sqlx::query_scalar("SELECT id FROM payments WHERE message_id = $1 FOR UPDATE")
+                .bind(original_message_id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let id = id
+            .and_then(|i| PaymentId::parse(&i))
+            .ok_or(StoreError::NotFound)?;
+        let p = load(&mut tx, &id, None, true).await?;
+        if p.return_reference.as_deref() == Some(return_imad) {
+            return Ok((p, true));
+        }
+        // A pacs.004 comes from the Fed, so it can only return a wire.
+        if p.rail != Rail::Fedwire {
+            return Err(StoreError::Invalid(
+                "a Fedwire return can only refer to a Fedwire payment".into(),
+            ));
+        }
+        // A return proves the wire settled, even if we have not recorded that
+        // yet (for example its acknowledgement was lost). Record the
+        // settlement first, then the return, in this one transaction.
+        let settle_path: &[PaymentStatus] = match p.status {
+            PaymentStatus::Completed => &[],
+            PaymentStatus::Submitted => &[PaymentStatus::Completed],
+            PaymentStatus::Submitting | PaymentStatus::Unknown => {
+                &[PaymentStatus::Submitted, PaymentStatus::Completed]
+            }
+            other => {
+                return Err(StoreError::Invalid(format!(
+                    "payment is {}; only a sent wire can be returned",
+                    other.as_str()
+                )))
+            }
+        };
+        if amount != p.amount {
+            return Err(StoreError::Invalid(format!(
+                "return of {amount} does not match the payment's {} (partial returns are not supported)",
+                p.amount
+            )));
+        }
+        for step in settle_path {
+            self.transition_in(
+                &mut tx,
+                &id,
+                *step,
+                "rail",
+                Some("settlement confirmed by the arrival of its return"),
+                &Patch::default(),
+            )
+            .await?;
+        }
+        sqlx::query("UPDATE payments SET return_ref = $2 WHERE id = $1")
+            .bind(id.as_str())
+            .bind(return_imad)
+            .execute(&mut *tx)
+            .await?;
+        let out = self
+            .transition_in(
+                &mut tx,
+                &id,
+                PaymentStatus::Returned,
+                "rail",
+                Some(reason),
+                &Patch {
+                    failure: Some(("returned".into(), reason.into())),
+                    ..Patch::default()
+                },
+            )
+            .await?;
+        tx.commit().await?;
+        Ok((out, false))
+    }
+}
+
+/// Clients see who moved their payment and when, but never the compliance
+/// reasoning: telling a client that a beneficiary matched a sanctions list
+/// would tip them off.
+fn redact_compliance_notes(p: &mut Payment) {
+    if let Some(events) = &mut p.events {
+        for e in events.iter_mut() {
+            if e.actor == "screening" || e.actor.starts_with("reviewer:") {
+                e.note = None;
+            }
+            if e.actor.starts_with("reviewer:") {
+                e.actor = "compliance".into();
+            }
+        }
+    }
+}
+
+/// Whether `decision` by `reviewer` already took effect on this payment.
+async fn already_decided(
     tx: &mut Tx<'_>,
-    client: &Client,
-    key: &str,
-    status: i32,
-    body: &Value,
-) -> Result<()> {
-    sqlx::query(
-        "UPDATE idempotency_keys SET response_status = $3, response_body = $4
-         WHERE client_id = $1 AND key = $2",
-    )
-    .bind(client.id.as_str())
-    .bind(key)
-    .bind(status)
-    .bind(body)
-    .execute(&mut **tx)
-    .await?;
-    Ok(())
+    p: &Payment,
+    decision: ReviewDecision,
+    reviewer: &str,
+) -> Result<bool> {
+    Ok(match decision {
+        ReviewDecision::Block => p.status == PaymentStatus::Blocked,
+        ReviewDecision::Approve => {
+            p.status != PaymentStatus::ManualReview
+                && !matches!(
+                    p.status,
+                    PaymentStatus::Blocked | PaymentStatus::Canceled | PaymentStatus::Created
+                )
+                && approvals(tx, p.id.as_str())
+                    .await?
+                    .iter()
+                    .any(|a| a.reviewer == reviewer)
+        }
+    })
 }
 
 async fn load(

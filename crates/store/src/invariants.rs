@@ -20,14 +20,19 @@ impl Store {
     /// Returns a list of violations; empty means healthy.
     pub async fn check_invariants(&self) -> Result<Vec<String>> {
         let mut v = Vec::new();
-        let pool = self.pool();
+        // One consistent snapshot: otherwise a payment committing between two
+        // queries can look like a mismatch.
+        let mut tx = self.begin().await?;
+        sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+            .execute(&mut *tx)
+            .await?;
 
         // 1. Every journal nets to zero per currency.
         for r in sqlx::query(
             "SELECT journal_id, currency, SUM(amount)::bigint AS s FROM ledger_entries
              GROUP BY 1, 2 HAVING SUM(amount) <> 0 LIMIT 20",
         )
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await?
         {
             v.push(format!(
@@ -49,7 +54,7 @@ impl Store {
                ON b.account_id = e.account_id AND b.bucket = e.bucket AND b.currency = e.currency
              WHERE COALESCE(b.amount, 0) <> COALESCE(e.total, 0) LIMIT 20",
         )
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await?
         {
             v.push(format!(
@@ -66,7 +71,7 @@ impl Store {
         for r in sqlx::query(
             "SELECT currency, SUM(amount)::bigint AS s FROM balances GROUP BY 1 HAVING SUM(amount) <> 0",
         )
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await?
         {
             v.push(format!(
@@ -81,7 +86,7 @@ impl Store {
             "SELECT b.account_id, b.bucket, -b.amount AS bal FROM balances b
              JOIN clients c ON c.id = b.account_id WHERE b.amount > 0 LIMIT 20",
         )
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await?
         {
             v.push(format!(
@@ -93,12 +98,14 @@ impl Store {
         }
 
         // 5. Each client's held balance is exactly its open payments plus
-        //    inbound funds under review.
+        //    inbound funds under review (including those being returned).
         for r in sqlx::query(
             "WITH expected AS (
                  SELECT client_id, amount FROM payments WHERE status = ANY($1)
                  UNION ALL
-                 SELECT client_id, amount FROM inbound_transfers WHERE status = 'held_for_review'
+                 SELECT client_id, amount FROM inbound_transfers
+                 WHERE status = 'held_for_review'
+                    OR (status = 'returning' AND returning_from = 'held_for_review')
              ), exp AS (SELECT client_id, SUM(amount)::bigint AS amt FROM expected GROUP BY 1)
              SELECT c.id, -COALESCE(b.amount, 0) AS held, COALESCE(exp.amt, 0) AS expected
              FROM clients c
@@ -107,7 +114,7 @@ impl Store {
              WHERE -COALESCE(b.amount, 0) <> COALESCE(exp.amt, 0) LIMIT 20",
         )
         .bind(statuses(PaymentStatus::holds_funds))
-        .fetch_all(pool)
+        .fetch_all(&mut *tx)
         .await?
         {
             v.push(format!(
@@ -126,13 +133,13 @@ impl Store {
             )
             .bind(rail.as_str())
             .bind(statuses(PaymentStatus::is_in_flight))
-            .fetch_one(pool)
+            .fetch_one(&mut *tx)
             .await?;
             let actual: i64 = -sqlx::query_scalar::<_, Option<i64>>(
                 "SELECT amount FROM balances WHERE account_id = $1 AND bucket = 'available' AND currency = 'USD'",
             )
             .bind(in_flight_account(rail).as_str())
-            .fetch_optional(pool)
+            .fetch_optional(&mut *tx)
             .await?
             .flatten()
             .unwrap_or(0);
@@ -144,17 +151,19 @@ impl Store {
             }
         }
 
-        // 7. Suspense holds exactly the unmatched inbound wires.
+        // 7. Suspense holds exactly the unmatched inbound wires (including
+        //    those being returned).
         let suspense_expected: i64 = sqlx::query_scalar(
-            "SELECT COALESCE(SUM(amount), 0)::bigint FROM inbound_transfers WHERE status = 'suspense'",
+            "SELECT COALESCE(SUM(amount), 0)::bigint FROM inbound_transfers
+             WHERE status = 'suspense' OR (status = 'returning' AND returning_from = 'suspense')",
         )
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await?;
         let suspense_actual: i64 = -sqlx::query_scalar::<_, Option<i64>>(
             "SELECT amount FROM balances WHERE account_id = $1 AND bucket = 'available' AND currency = 'USD'",
         )
         .bind(accounts::suspense().as_str())
-        .fetch_optional(pool)
+        .fetch_optional(&mut *tx)
         .await?
         .flatten()
         .unwrap_or(0);
@@ -172,11 +181,29 @@ impl Store {
                AND NOT EXISTS (SELECT 1 FROM journals j WHERE j.payment_id = p.id
                                AND j.description = 'outbound payment settled')",
         )
-        .fetch_one(pool)
+        .fetch_one(&mut *tx)
         .await?;
         if missing > 0 {
             v.push(format!(
                 "{missing} completed payments have no settlement journal"
+            ));
+        }
+
+        // 9. The conversion account is flat: dollars in, converted at 10,000
+        //    USDC base units per cent, exactly cancel USDC out. Anything else
+        //    means USDC was paid without matching dollars, or the reverse.
+        let net: Option<String> = sqlx::query_scalar(
+            "SELECT SUM(CASE WHEN currency = $2 THEN amount::numeric * $3 ELSE amount::numeric END)::text
+             FROM balances WHERE account_id = $1",
+        )
+        .bind(ledger_core::accounts::usdc_conversion().as_str())
+        .bind(ledger_core::Currency::Usd.code())
+        .bind(ledger_core::posting::USDC_UNITS_PER_CENT)
+        .fetch_one(&mut *tx)
+        .await?;
+        if let Some(n) = net.filter(|n| n != "0") {
+            v.push(format!(
+                "the USD/USDC conversion account is not flat: {n} base units"
             ));
         }
         Ok(v)

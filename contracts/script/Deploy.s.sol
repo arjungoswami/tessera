@@ -21,6 +21,16 @@ contract Deploy is Script {
         address operator = vm.envAddress("OPERATOR");
         address guardian = vm.envAddress("GUARDIAN");
         uint256 dailyLimit = vm.envUint("DAILY_LIMIT");
+        // Refuse settings that are almost certainly mistakes.
+        require(
+            block.chainid == 84532 || vm.envOr("ALLOW_ANY_CHAIN", false), "not Base Sepolia (set ALLOW_ANY_CHAIN=true)"
+        );
+        require(usdc.code.length > 0, "USDC has no code on this chain");
+        (bool ok, bytes memory ret) = usdc.staticcall(abi.encodeWithSignature("decimals()"));
+        require(ok && ret.length == 32 && abi.decode(ret, (uint8)) == 6, "token does not have 6 decimals");
+        require(owner != address(0) && operator != address(0) && guardian != address(0), "zero role address");
+        require(owner != operator && operator != guardian && owner != guardian, "roles must be different keys");
+        require(dailyLimit > 0, "daily limit must be positive");
         vm.startBroadcast();
         vault = new PayoutVault(IERC20(usdc), owner, operator, guardian, dailyLimit);
         vm.stopBroadcast();

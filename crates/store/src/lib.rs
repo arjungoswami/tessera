@@ -6,6 +6,9 @@
 //! Nothing here holds state in memory: any process can die at any point and
 //! another can pick up the work from the database.
 
+pub mod chain;
+pub mod counterparties;
+pub mod idempotency;
 pub mod inbound;
 pub mod invariants;
 pub mod ledger;
@@ -46,6 +49,10 @@ pub enum StoreError {
     IdempotencyInProgress,
     #[error("{0}")]
     Invalid(String),
+    #[error("the resource changed (now at version {current}); fetch it again")]
+    PreconditionFailed { current: i64 },
+    #[error("the counterparty is not active or is blocked")]
+    CounterpartyNotPayable,
 }
 
 pub type Result<T, E = StoreError> = std::result::Result<T, E>;
@@ -85,9 +92,13 @@ fn random_token(len: usize) -> String {
 
 impl Store {
     pub async fn connect(url: &str, max_connections: u32) -> Result<Self> {
+        let opts: sqlx::postgres::PgConnectOptions = url.parse()?;
+        // No single statement may hold a connection for long.
+        let opts = opts.options([("statement_timeout", "30s"), ("lock_timeout", "10s")]);
         let pool = PgPoolOptions::new()
             .max_connections(max_connections)
-            .connect(url)
+            .acquire_timeout(std::time::Duration::from_secs(10))
+            .connect_with(opts)
             .await?;
         Ok(Self::from_pool(pool))
     }
@@ -120,16 +131,41 @@ impl Store {
         webhook_url: Option<&str>,
         review_threshold: Option<i64>,
     ) -> Result<NewClient> {
-        if name.trim().is_empty() {
-            return Err(StoreError::Invalid("name is required".into()));
+        let mut tx = self.begin().await?;
+        let c = self
+            .create_client_in(&mut tx, name, webhook_url, review_threshold)
+            .await?;
+        tx.commit().await?;
+        Ok(c)
+    }
+
+    /// [`Store::create_client`] inside the caller's transaction.
+    pub async fn create_client_in(
+        &self,
+        tx: &mut Tx<'_>,
+        name: &str,
+        webhook_url: Option<&str>,
+        review_threshold: Option<i64>,
+    ) -> Result<NewClient> {
+        if name.trim().is_empty() || name.len() > 140 || name.chars().any(|c| c.is_control()) {
+            return Err(StoreError::Invalid(
+                "name is required (max 140 characters, no control characters)".into(),
+            ));
         }
         let id = AccountId::from_suffix(new_suffix());
         let api_key = format!("sk_test_{}", random_token(32));
-        let webhook_secret = format!("whsec_{}", random_token(32));
-        let mut tx = self.begin().await?;
+        // Standard Webhooks secret: "whsec_" + base64 of 32 random bytes.
+        let webhook_secret = {
+            use base64::Engine;
+            let bytes: [u8; 32] = rand::random();
+            format!(
+                "whsec_{}",
+                base64::engine::general_purpose::STANDARD.encode(bytes)
+            )
+        };
         sqlx::query("INSERT INTO accounts (id, kind) VALUES ($1, 'client_liability')")
             .bind(id.as_str())
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?;
         // Account numbers are what inbound wires are addressed to. Retry on the
         // (unlikely) collision rather than trusting randomness.
@@ -143,7 +179,7 @@ impl Store {
                 "SELECT EXISTS (SELECT 1 FROM clients WHERE account_number = $1)",
             )
             .bind(&candidate)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
             if !taken {
                 account_number = candidate;
@@ -166,15 +202,14 @@ impl Store {
         .bind(webhook_url)
         .bind(&webhook_secret)
         .bind(review_threshold)
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
         sqlx::query(
             "INSERT INTO balances (account_id, bucket, currency) VALUES ($1, 'available', 'USD'), ($1, 'held', 'USD')",
         )
         .bind(id.as_str())
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
-        tx.commit().await?;
         Ok(NewClient {
             id: id.to_string(),
             object: "client",
@@ -188,7 +223,7 @@ impl Store {
 
     pub async fn authenticate(&self, api_key: &str) -> Result<Option<Client>> {
         let row = sqlx::query(
-            "SELECT id, name, account_number, webhook_url, webhook_secret, review_threshold
+            "SELECT id, name, account_number, webhook_url, webhook_secret, review_threshold, frozen
              FROM clients WHERE api_key_hash = $1",
         )
         .bind(sha256_hex(api_key.as_bytes()))
@@ -199,7 +234,7 @@ impl Store {
 
     pub async fn client(&self, id: &AccountId) -> Result<Client> {
         let row = sqlx::query(
-            "SELECT id, name, account_number, webhook_url, webhook_secret, review_threshold
+            "SELECT id, name, account_number, webhook_url, webhook_secret, review_threshold, frozen
              FROM clients WHERE id = $1",
         )
         .bind(id.as_str())
@@ -207,6 +242,92 @@ impl Store {
         .await?
         .ok_or(StoreError::NotFound)?;
         client_from_row(&row)
+    }
+
+    /// Freeze or unfreeze a client (compliance). A frozen client's payments
+    /// are not sent and its inbound funds are held for review.
+    pub async fn set_frozen(
+        &self,
+        id: &AccountId,
+        frozen: bool,
+        reason: &str,
+        reviewer: &str,
+    ) -> Result<Client> {
+        let mut tx = self.begin().await?;
+        let current: Option<bool> =
+            sqlx::query_scalar("SELECT frozen FROM clients WHERE id = $1 FOR UPDATE")
+                .bind(id.as_str())
+                .fetch_optional(&mut *tx)
+                .await?;
+        match current {
+            None => return Err(StoreError::NotFound),
+            // Already in that state: nothing to record or announce.
+            Some(f) if f == frozen => {
+                tx.commit().await?;
+                return self.client(id).await;
+            }
+            Some(_) => {}
+        }
+        sqlx::query("INSERT INTO account_actions (client_id, action, actor, reason) VALUES ($1, $2, $3, $4)")
+            .bind(id.as_str())
+            .bind(if frozen { "freeze" } else { "unfreeze" })
+            .bind(reviewer)
+            .bind(reason)
+            .execute(&mut *tx)
+            .await
+            .map_err(|e| match &e {
+                sqlx::Error::Database(d) if d.is_foreign_key_violation() => StoreError::NotFound,
+                _ => e.into(),
+            })?;
+        let n = sqlx::query("UPDATE clients SET frozen = $2, frozen_reason = $3 WHERE id = $1")
+            .bind(id.as_str())
+            .bind(frozen)
+            .bind(frozen.then(|| format!("{reason} (by {reviewer})")))
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if n == 0 {
+            return Err(StoreError::NotFound);
+        }
+        let topic = if frozen {
+            "account.frozen"
+        } else {
+            "account.unfrozen"
+        };
+        payments::insert_outbox(
+            &mut tx,
+            Some(id.as_str()),
+            topic,
+            &serde_json::json!({ "id": id, "object": "account", "frozen": frozen }),
+        )
+        .await?;
+        tx.commit().await?;
+        self.client(id).await
+    }
+
+    /// Replace a client's API key. The old key stops working at once. Returns
+    /// the new key, which is shown only this once.
+    pub async fn rotate_api_key(&self, id: &AccountId, actor: &str) -> Result<String> {
+        let key = format!("sk_test_{}", random_token(32));
+        let mut tx = self.begin().await?;
+        let n = sqlx::query("UPDATE clients SET api_key_hash = $2 WHERE id = $1")
+            .bind(id.as_str())
+            .bind(sha256_hex(key.as_bytes()))
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if n == 0 {
+            return Err(StoreError::NotFound);
+        }
+        sqlx::query(
+            "INSERT INTO account_actions (client_id, action, actor) VALUES ($1, 'rotate_key', $2)",
+        )
+        .bind(id.as_str())
+        .bind(actor)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(key)
     }
 
     /// Drop idempotency records older than `hours`. They protect against
@@ -231,5 +352,6 @@ pub(crate) fn client_from_row(r: &sqlx::postgres::PgRow) -> Result<Client> {
         webhook_url: r.try_get("webhook_url")?,
         webhook_secret: r.try_get("webhook_secret")?,
         review_threshold: r.try_get("review_threshold")?,
+        frozen: r.try_get("frozen")?,
     })
 }

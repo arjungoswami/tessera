@@ -32,7 +32,7 @@ contract Handler is Test {
 
     /// Payout with either a fresh ID or a previously used one (to attack exactly-once).
     function payout(uint256 idSeed, bool reuse, address to, uint256 amount) external {
-        if (to == address(0) || to == address(vault)) to = address(0xBEEF);
+        if (to == address(0) || to == address(vault) || to == address(usdc)) to = address(0xBEEF);
         amount = bound(amount, 1, 300_000e6);
         bytes32 id = (reuse && idsUsed.length > 0)
             ? idsUsed[idSeed % idsUsed.length]
@@ -51,6 +51,35 @@ contract Handler is Test {
             if (replay) rejectedReplays += 1;
         }
         if (vault.spentToday() > ghostMaxSpentToday) ghostMaxSpentToday = vault.spentToday();
+    }
+
+    /// Pay once, then try the same message ID again with a different recipient
+    /// and amount. Makes sure every run really attacks exactly-once.
+    function replay(uint256 seed, uint256 amount) external {
+        if (vault.paused()) {
+            vm.prank(owner);
+            vault.unpause();
+        }
+        bytes32 id = keccak256(abi.encode("replay", seed, idsUsed.length));
+        if (timesPaid[id] == 0) {
+            vm.prank(operator);
+            try vault.payout(id, address(0xCAFE), 1) {
+                timesPaid[id] += 1;
+                ghostPaid += 1;
+                idsUsed.push(id);
+                successfulPayouts += 1;
+            } catch {
+                return; // e.g. today's limit is used up
+            }
+        }
+        uint256 before = usdc.balanceOf(address(vault));
+        vm.prank(operator);
+        try vault.payout(id, address(0xD00D), bound(amount, 1, 1e12)) {
+            timesPaid[id] += 1;
+            ghostPaid += before - usdc.balanceOf(address(vault));
+        } catch {
+            rejectedReplays += 1;
+        }
     }
 
     function payoutFromStranger(address caller, bytes32 id, uint256 amount) external {

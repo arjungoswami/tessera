@@ -9,7 +9,7 @@
 //!   may have settled. Resolve with [`Rail::query`] (pacs.028).
 //! - `200` with a pacs.002: accepted and settled (`ACSC`) or rejected (`RJCT`).
 
-use crate::iso20022::{CreditTransfer, Pacs002, Pacs008, Pacs028, TxSts};
+use crate::iso20022::{CreditTransfer, Pacs002, Pacs004, Pacs008, Pacs028, TxSts};
 use crate::{Beneficiary, Instruction, Rail, RailError, RailStatus, SubmitOutcome};
 use chrono::Utc;
 use std::time::Duration;
@@ -82,6 +82,56 @@ impl FedwireHttp {
             .await
     }
 
+    /// Send settled funds back to the originating bank (pacs.004). `return_id`
+    /// is deterministic per inbound transfer, so a resend is deduped; status
+    /// is queried with [`Rail::query`] on the same ID. `note` goes to the
+    /// other bank: never put an internal or compliance reason in it.
+    pub async fn send_return(
+        &self,
+        return_id: &str,
+        original_imad: &str,
+        amount_minor: i64,
+        note: &str,
+    ) -> Result<SubmitOutcome, RailError> {
+        // MS03: "reason not specified", the neutral ISO 20022 return code.
+        let xml = Pacs004::new(
+            return_id,
+            original_imad,
+            amount_minor,
+            Utc::now().date_naive(),
+            Utc::now(),
+            "MS03",
+            note,
+        )
+        .to_xml()
+        .map_err(|e| RailError::Invalid(e.to_string()))?;
+        let resp = match self.post_xml("/fedwire/returns", xml).await {
+            Ok(r) => r,
+            Err(e) if e.is_connect() => return Err(RailError::Unavailable(e.to_string())),
+            Err(_) => return Ok(SubmitOutcome::Unknown),
+        };
+        match resp.status().as_u16() {
+            200 => {}
+            503 => return Err(RailError::Unavailable("503 from Fedwire".into())),
+            _ => return Ok(SubmitOutcome::Unknown),
+        }
+        let Ok(body) = resp.text().await else {
+            return Ok(SubmitOutcome::Unknown);
+        };
+        let Ok(report) = Pacs002::from_xml(&body) else {
+            return Ok(SubmitOutcome::Unknown);
+        };
+        Ok(match report.status().tx_sts {
+            TxSts::ACSC => SubmitOutcome::Accepted {
+                rail_ref: report.status().clr_sys_ref.clone().unwrap_or_default(),
+            },
+            TxSts::RJCT => SubmitOutcome::Rejected {
+                reason: reason_of(&report),
+            },
+            TxSts::PDNG => SubmitOutcome::Unknown,
+        })
+    }
+
     /// The day's account statement from the Fed, for reconciliation.
     pub async fn statement(&self) -> Result<serde_json::Value, RailError> {
         let r = self
@@ -99,7 +149,7 @@ impl FedwireHttp {
     }
 }
 
-fn reason(p: &Pacs002) -> String {
+fn reason_of(p: &Pacs002) -> String {
     p.status()
         .sts_rsn_inf
         .as_ref()
@@ -139,7 +189,7 @@ impl Rail for FedwireHttp {
                 rail_ref: report.status().clr_sys_ref.clone().unwrap_or_default(),
             },
             TxSts::RJCT => SubmitOutcome::Rejected {
-                reason: reason(&report),
+                reason: reason_of(&report),
             },
             TxSts::PDNG => SubmitOutcome::Unknown,
         })
@@ -168,7 +218,7 @@ impl Rail for FedwireHttp {
             TxSts::ACSC => RailStatus::Settled { rail_ref },
             TxSts::PDNG => RailStatus::Pending { rail_ref },
             TxSts::RJCT => RailStatus::Rejected {
-                reason: reason(&report),
+                reason: reason_of(&report),
             },
         })
     }

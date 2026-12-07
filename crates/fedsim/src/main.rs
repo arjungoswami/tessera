@@ -5,7 +5,9 @@
 //! - `FEDSIM_BANK_ROUTING` our bank's ABA routing number (default `021000021`)
 //! - `FEDSIM_BANK_INBOUND_URL` where inbound wires are delivered
 //!   (default `http://127.0.0.1:8080/internal/fedwire/inbound`)
-//! - `TESSERA_ADMIN_TOKEN` bearer token for that endpoint
+//! - `FEDSIM_BANK_RETURNS_URL` where returns of our wires are delivered
+//!   (default `http://127.0.0.1:8080/internal/fedwire/returns`)
+//! - `TESSERA_ADMIN_TOKEN` bearer token for those endpoints
 //! - `FEDSIM_HOURS` `enforce` or `always_open` (default `always_open`)
 //! - `FEDSIM_SEED`, `FEDSIM_FAIL_BEFORE`, `FEDSIM_DROP_RESPONSE`, `FEDSIM_REJECT`
 
@@ -35,6 +37,10 @@ async fn main() -> std::io::Result<()> {
         bank_inbound_url: env(
             "FEDSIM_BANK_INBOUND_URL",
             "http://127.0.0.1:8080/internal/fedwire/inbound",
+        ),
+        bank_returns_url: env(
+            "FEDSIM_BANK_RETURNS_URL",
+            "http://127.0.0.1:8080/internal/fedwire/returns",
         ),
         bank_token: env("TESSERA_ADMIN_TOKEN", "dev-admin-token"),
         hours: match env("FEDSIM_HOURS", "always_open").as_str() {

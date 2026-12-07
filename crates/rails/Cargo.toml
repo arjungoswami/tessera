@@ -8,7 +8,7 @@ license.workspace = true
 [features]
 default = []
 # Live USDC rail through the PayoutVault contract (pulls in alloy).
-base = ["dep:alloy", "dep:tokio"]
+base = ["dep:alloy"]
 
 [dependencies]
 ledger-core = { path = "../ledger-core" }
@@ -23,10 +23,10 @@ quick-xml = { version = "0.38", features = ["serialize"] }
 reqwest.workspace = true
 uuid = { version = "1", features = ["v5"] }
 alloy = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
+tokio.workspace = true
 
 [dev-dependencies]
-tokio.workspace = true
+proptest = "1"
 
 [lints]
 workspace = true

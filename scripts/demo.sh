@@ -1,12 +1,15 @@
 #!/usr/bin/env bash
-# End-to-end demo: Postgres, a local EVM chain with the PayoutVault, the
-# Fedwire simulator and the Tessera service, driven through the public API.
+# Runs Tessera locally: Postgres, a local EVM chain with the PayoutVault, the
+# Fedwire simulator and the Tessera service.
 #
-#   ./scripts/demo.sh
+#   ./scripts/demo.sh             scripted walkthrough of the API in the terminal
+#   ./scripts/demo.sh dashboard   start everything and open the demo dashboard
 #
-# Needs: docker, cargo, foundry (forge, anvil), curl, jq. Ports 5432, 8080,
-# 8081 and 8545 must be free. Everything it starts is stopped on exit.
+# Needs: docker, cargo, foundry (forge, anvil, cast), curl, jq. Ports 5432,
+# 8080, 8081 and 8545 must be free. Each run uses a fresh database
+# (tessera_demo). Everything it starts is stopped on exit (Ctrl-C).
 set -euo pipefail
+mode="${1:-walkthrough}"
 
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
@@ -21,7 +24,14 @@ trap cleanup EXIT
 
 API=http://127.0.0.1:8080
 FED=http://127.0.0.1:8081
-ADMIN=demo-admin-token
+ADMIN=demo-admin-token-0001
+RPC=http://127.0.0.1:8545
+# Well-known anvil test accounts. These keys are public; never use them on a
+# real network.
+DEPLOYER_KEY=0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80
+OPERATOR_KEY=0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d
+FUNDER_KEY=0x7c852118294e51e653712a81e05800f419141751be58f605c371e15141b007a6
+FUNDER=0x90F79bf6EB2c4f870365E785982E1f101E93b906
 bold() { printf '\n\033[1m== %s\033[0m\n' "$*"; }
 api() { # method path [json] [idempotency-key]
   local args=(-s -X "$1" "$API$2" -H "authorization: Bearer $KEY" -H 'content-type: application/json')
@@ -29,9 +39,10 @@ api() { # method path [json] [idempotency-key]
   [ -n "${4:-}" ] && args+=(-H "idempotency-key: $4")
   curl "${args[@]}"
 }
-admin() { # method path [json]
+admin() { # method path [json] [idempotency-key]
   local args=(-s -X "$1" "$API$2" -H "authorization: Bearer $ADMIN" -H 'content-type: application/json')
   [ -n "${3:-}" ] && args+=(-d "$3")
+  [ -n "${4:-}" ] && args+=(-H "idempotency-key: $4")
   curl "${args[@]}"
 }
 wait_status() { # payment-id status
@@ -46,37 +57,59 @@ wait_status() { # payment-id status
 
 bold "Starting Postgres, anvil, the Fedwire simulator and Tessera"
 docker compose up -d --wait >/dev/null
-(cd contracts && forge build >/dev/null)
+docker compose exec -T postgres psql -q -U tessera -d tessera \
+  -c 'DROP DATABASE IF EXISTS tessera_demo' -c 'CREATE DATABASE tessera_demo' >/dev/null
+(cd contracts && forge build >/dev/null 2>&1)
 anvil --port 8545 --block-time 1 --silent >"$logs/anvil.log" 2>&1 &
 pids+=($!)
 sleep 1
 deploy=$(cd contracts && forge script script/Deploy.s.sol:DeployLocal \
-  --rpc-url http://127.0.0.1:8545 --broadcast \
-  --private-key 0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80 2>&1)
+  --rpc-url "$RPC" --broadcast --private-key "$DEPLOYER_KEY" 2>&1)
 VAULT=$(echo "$deploy" | grep -Eo 'PayoutVault 0x[0-9a-fA-F]{40}' | awk '{print $2}' | head -1)
+USDC=$(echo "$deploy" | grep -Eo 'MockUSDC 0x[0-9a-fA-F]{40}' | awk '{print $2}' | head -1)
 [ -n "$VAULT" ] || { echo "vault deployment failed:"; echo "$deploy" | tail -20; exit 1; }
 echo "PayoutVault deployed at $VAULT (holding 1,000,000 mock USDC)"
+# A wallet the dashboard can use to send test USDC to deposit addresses.
+cast send -q "$USDC" 'mint(address,uint256)' "$FUNDER" 100000000000 --rpc-url "$RPC" --private-key "$DEPLOYER_KEY"
+START_BLOCK=$(cast block-number --rpc-url "$RPC")
 
 cargo build -q --release -p api -p fedsim
 TESSERA_ADMIN_TOKEN=$ADMIN FEDSIM_BANK_INBOUND_URL=$API/internal/fedwire/inbound \
   ./target/release/fedsim >"$logs/fedsim.log" 2>&1 &
 pids+=($!)
-DATABASE_URL=postgres://tessera:tessera@localhost:5432/tessera \
+DATABASE_URL=postgres://tessera:tessera@localhost:5432/tessera_demo \
   TESSERA_ADMIN_TOKEN=$ADMIN TESSERA_FEDWIRE_HOURS=always_open TESSERA_RECOVERY_GRACE_SECS=1 \
-  FEDWIRE_URL=$FED BASE_RPC_URL=http://127.0.0.1:8545 PAYOUT_VAULT_ADDRESS=$VAULT \
-  OPERATOR_PRIVATE_KEY=0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d \
-  BASE_CONFIRMATIONS=2 ./target/release/tessera >"$logs/tessera.log" 2>&1 &
+  TESSERA_DASHBOARD=on TESSERA_DEMO_FUNDER_KEY=$FUNDER_KEY \
+  FEDWIRE_URL=$FED BASE_RPC_URL=$RPC PAYOUT_VAULT_ADDRESS=$VAULT OPERATOR_PRIVATE_KEY=$OPERATOR_KEY \
+  BASE_CONFIRMATIONS=2 BASE_FINALITY=confirmations BASE_DEPOSIT_START_BLOCK=$START_BLOCK \
+  ./target/release/tessera >"$logs/tessera.log" 2>&1 &
 pids+=($!)
 up=""
 for _ in $(seq 1 100); do curl -sf "$API/health" >/dev/null && { up=1; break; }; sleep 0.2; done
 [ -n "$up" ] || { echo "tessera did not start:"; tail -20 "$logs/tessera.log"; exit 1; }
 
-bold "Ops onboards a client and records the vault's USDC float in the ledger"
-client=$(admin POST /internal/clients '{"name":"Northwind Treasury","review_threshold":5000000}')
+# Record the vault's USDC float in the ledger, and load a pool of deposit
+# addresses for clients (a real deployment derives these from its own keys).
+admin POST /internal/treasury/usdc '{"units":1000000000000,"note":"demo vault float"}' treasury-1 >/dev/null
+addrs=$(for i in $(seq 1 20); do printf '"0x%040x",' $((0xd0000 + i)); done)
+admin POST /internal/deposit_addresses "{\"addresses\":[${addrs%,}]}" >/dev/null
+
+if [ "$mode" = "dashboard" ]; then
+  url="$API/dashboard#token=$ADMIN"
+  bold "Tessera is running"
+  echo "Dashboard: $url"
+  echo "Admin token: $ADMIN"
+  echo "Logs: $logs. Press Ctrl-C to stop everything."
+  command -v open >/dev/null && open "$url" || true
+  wait
+  exit 0
+fi
+
+bold "Ops onboards a client"
+client=$(admin POST /internal/clients '{"name":"Northwind Treasury","review_threshold":5000000}' client-1)
 echo "$client" | jq '{id, account_number, routing_number}'
 KEY=$(echo "$client" | jq -r .api_key)
 ACCT=$(echo "$client" | jq -r .account_number)
-admin POST /internal/treasury/usdc '{"units":1000000000000,"note":"demo vault float"}' >/dev/null
 
 bold "Another bank wires \$25,000.00 in through the Fed"
 curl -s -X POST "$FED/fedwire/admin/inbound" -H 'content-type: application/json' \
@@ -96,7 +129,7 @@ bold "Pay \$500.00 out as USDC on chain; completed only after 2 confirmations"
 P2=$(api POST /v1/payments '{"amount":50000,"currency":"usd","rail":"base_usdc","beneficiary":{"name":"Fabrikam Labs","address":"0x000000000000000000000000000000000000bEEF"}}' usdc-1 | jq -r .id)
 wait_status "$P2" completed
 api GET "/v1/payments/$P2" | jq -c '{status, rail_reference}'
-echo "on-chain balance of 0x...bEEF: $(cast call "$(cast call "$VAULT" 'token()(address)' --rpc-url http://127.0.0.1:8545)" 'balanceOf(address)(uint256)' 0x000000000000000000000000000000000000bEEF --rpc-url http://127.0.0.1:8545) units"
+echo "on-chain balance of 0x...bEEF: $(cast call "$USDC" 'balanceOf(address)(uint256)' 0x000000000000000000000000000000000000bEEF --rpc-url "$RPC") units"
 
 bold "The Fed loses every response: the wire goes out but we never hear back"
 curl -s -X POST "$FED/fedwire/admin/faults" -H 'content-type: application/json' -d '{"fail_before":0,"drop_response":1.0,"reject":0}' >/dev/null

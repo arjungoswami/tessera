@@ -12,6 +12,8 @@
 //!             in_flight(rail)  -> usdc_conversion -> usdc_treasury   (USDC, two currencies)
 //! released    client.held      -> client.available          (cancel, block, reject before acceptance)
 //! returned    in_flight(rail)  -> client.available          (rail rejects after acceptance)
+//! returned    fed_master       -> client.available          (settled wire sent back later)
+//!             usdc_treasury -> usdc_conversion -> client.available   (USDC sent back)
 //! ```
 //!
 //! Sign convention as in [`crate::ledger`]: `transfer(debit, credit)`.
@@ -39,9 +41,22 @@ pub fn usd_to_usdc(amount: Money) -> Result<Money, LedgerError> {
     }
     amount
         .minor()
-        .checked_mul(10_000)
+        .checked_mul(USDC_UNITS_PER_CENT)
         .map(|m| Money::new(m, Currency::Usdc))
         .ok_or(LedgerError::Money(MoneyError::Overflow))
+}
+
+/// USDC base units per USD cent (USDC has 6 decimals, cents have 2).
+pub const USDC_UNITS_PER_CENT: i64 = 10_000;
+
+/// Split an on-chain USDC amount into whole cents and sub-cent dust, so that
+/// `cents * 10_000 + dust == units` exactly. `None` if the cents would not
+/// fit in an i64 (far beyond the real USDC supply).
+pub fn split_usdc_units(units: u128) -> Option<(i64, i64)> {
+    let per = USDC_UNITS_PER_CENT as u128;
+    let cents = i64::try_from(units / per).ok()?;
+    let dust = (units % per) as i64; // always < 10_000
+    Some((cents, dust))
 }
 
 pub fn in_flight_account(rail: Rail) -> AccountId {
@@ -124,6 +139,36 @@ fn return_from_in_flight(legs: Legs<'_>, id: JournalId) -> Result<Journal, Ledge
         .build()
 }
 
+/// A settled payment came back: the reverse of [`settle`], straight to the
+/// client's available balance.
+fn returned_after_settlement(legs: Legs<'_>, id: JournalId) -> Result<Journal, LedgerError> {
+    let b = JournalBuilder::new(id, "settled payment returned by the beneficiary's bank")
+        .for_payment(legs.payment.clone());
+    match legs.rail {
+        Rail::Fedwire => b
+            .transfer(
+                (&accounts::fed_master(), Bucket::Available),
+                (legs.client, Bucket::Available),
+                legs.amount,
+            )?
+            .build(),
+        Rail::BaseUsdc => {
+            let conv = accounts::usdc_conversion();
+            b.transfer(
+                (&accounts::usdc_treasury(), Bucket::Available),
+                (&conv, Bucket::Available),
+                usd_to_usdc(legs.amount)?,
+            )?
+            .transfer(
+                (&conv, Bucket::Available),
+                (legs.client, Bucket::Available),
+                legs.amount,
+            )?
+            .build()
+        }
+    }
+}
+
 /// Journals to post, in order, when a payment moves `from -> to`. The caller
 /// must already have checked the transition with [`PaymentStatus::transition`];
 /// transitions that move no money return an empty list.
@@ -140,6 +185,7 @@ pub fn journals_for_transition(
         // Resolved straight from "unknown": both legs in one transaction.
         (Unknown, Completed) => vec![to_in_flight(legs, next_id())?, settle(legs, next_id())?],
         (Submitted, Rejected) => vec![return_from_in_flight(legs, next_id())?],
+        (Completed, Returned) => vec![returned_after_settlement(legs, next_id())?],
         (f, Canceled | Blocked | Rejected) if f.holds_funds() => {
             vec![release(legs, next_id(), to.as_str())?]
         }

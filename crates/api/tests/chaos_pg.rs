@@ -23,9 +23,9 @@ use serde_json::json;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+use store::idempotency::IdemRequest;
 use store::inbound::InboundWire;
 use store::model::NewPayment;
-use store::payments::IdemRequest;
 
 const CLIENTS: usize = 6;
 const PAYMENTS_PER_CLIENT: usize = 60;
@@ -138,11 +138,14 @@ async fn service_survives_faults_crashes_and_retries() {
                         routing_number: "026009593".into(),
                         account_number: "123456789".into(),
                     },
+                    counterparty_id: None,
                     description: None,
                     metadata: json!({}),
                 };
                 let key = format!("c{i}_p{n}");
+                let scope = c.id.to_string();
                 let idem = IdemRequest {
+                    scope: &scope,
                     key: &key,
                     method: "POST",
                     path: "/v1/payments",

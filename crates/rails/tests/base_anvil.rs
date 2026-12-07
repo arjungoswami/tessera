@@ -13,7 +13,9 @@ use alloy::sol;
 use alloy::sol_types::SolValue;
 use ledger_core::{Currency, Money, PaymentId};
 use rails::base_usdc::{BaseUsdcConfig, BaseUsdcRail};
+use rails::chain::MemoryJournal;
 use rails::{message_id_for, Beneficiary, Instruction, Rail, RailError, RailStatus, SubmitOutcome};
+use std::collections::BTreeSet;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,6 +31,11 @@ sol! {
         function mint(address to, uint256 amount) external;
         function balanceOf(address a) external view returns (uint256);
         function pause() external;
+    }
+
+    #[sol(rpc)]
+    interface ITransfer {
+        function transfer(address to, uint256 amount) external returns (bool);
     }
 }
 
@@ -92,12 +99,21 @@ fn ix(n: u64, to: Address, cents: i64) -> Instruction {
     }
 }
 
-#[tokio::test]
-async fn payout_vault_rail_on_anvil() {
+struct Chain {
+    _anvil: Anvil,
+    url: String,
+    owner: DynProvider,
+    usdc: Address,
+    vault: Address,
+}
+
+/// Start anvil, deploy MockUSDC and the vault (1M USDC/day limit), fund the
+/// vault with 10,000 USDC. `None` if the toolchain or artifacts are missing.
+async fn chain() -> Option<Chain> {
     let (Some(usdc_code), Some(vault_code)) = (artifact("MockUSDC"), artifact("PayoutVault"))
     else {
         skip("contract artifacts missing (run forge build in contracts/)");
-        return;
+        return None;
     };
     let port = {
         let l = std::net::TcpListener::bind("127.0.0.1:0").expect("port");
@@ -110,9 +126,9 @@ async fn payout_vault_rail_on_anvil() {
         .spawn()
     else {
         skip("anvil not found");
-        return;
+        return None;
     };
-    let _anvil = Anvil(child);
+    let anvil = Anvil(child);
     let url = format!("http://127.0.0.1:{port}");
     let owner = provider(&url, OWNER_KEY);
     for _ in 0..100 {
@@ -121,8 +137,6 @@ async fn payout_vault_rail_on_anvil() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-
-    // Deploy: mock USDC, then the vault (owner, operator, guardian, 1M USDC/day).
     let operator: PrivateKeySigner = OPERATOR_KEY.parse().expect("key");
     let guardian: PrivateKeySigner = GUARDIAN_KEY.parse().expect("key");
     let owner_addr: PrivateKeySigner = OWNER_KEY.parse().expect("key");
@@ -138,26 +152,57 @@ async fn payout_vault_rail_on_anvil() {
     let mut code = vault_code.to_vec();
     code.extend_from_slice(&args);
     let vault = deploy(&owner, Bytes::from(code)).await;
-    let token = ITestAdmin::new(usdc, &owner);
-    token
-        .mint(vault, U256::from(10_000_000_000u64)) // 10,000 USDC
+    ITestAdmin::new(usdc, &owner)
+        .mint(vault, U256::from(10_000_000_000u64))
         .send()
         .await
         .expect("mint")
         .get_receipt()
         .await
         .expect("mint receipt");
+    Some(Chain {
+        _anvil: anvil,
+        url,
+        owner,
+        usdc,
+        vault,
+    })
+}
 
-    let rail = Arc::new(
-        BaseUsdcRail::new(BaseUsdcConfig {
-            rpc_url: url.clone(),
-            vault,
-            operator_key: OPERATOR_KEY.into(),
-            confirmations: 3,
-            receipt_timeout: Duration::from_secs(10),
-            log_lookback_blocks: 1_000,
-        })
+fn rail(
+    c: &Chain,
+    confirmations: u64,
+    receipt_timeout: Duration,
+    journal: Arc<MemoryJournal>,
+) -> Arc<BaseUsdcRail> {
+    Arc::new(
+        BaseUsdcRail::new(
+            BaseUsdcConfig {
+                rpc_url: c.url.clone(),
+                vault: c.vault,
+                operator_key: OPERATOR_KEY.into(),
+                confirmations,
+                receipt_timeout,
+                log_lookback_blocks: 1_000,
+                log_chunk_blocks: 7,
+                finality: rails::base_usdc::Finality::Confirmations,
+            },
+            journal,
+        )
         .expect("rail"),
+    )
+}
+
+#[tokio::test]
+async fn payout_vault_rail_on_anvil() {
+    let Some(c) = chain().await else { return };
+    let (owner, usdc, vault, url) = (&c.owner, c.usdc, c.vault, c.url.clone());
+    let token = ITestAdmin::new(usdc, owner);
+    let rail = rail(
+        &c,
+        3,
+        Duration::from_secs(10),
+        Arc::new(MemoryJournal::default()),
     );
     let alice = Address::repeat_byte(0xA1);
 
@@ -234,5 +279,116 @@ async fn payout_vault_rail_on_anvil() {
             .await
             .expect("query"),
         RailStatus::NotFound
+    );
+}
+
+/// A payout that is not mined in time is replaced at the same nonce with
+/// higher fees, and only one version is ever mined.
+#[tokio::test]
+async fn stuck_payout_is_replaced_at_the_same_nonce() {
+    let Some(c) = chain().await else { return };
+    c.owner
+        .raw_request::<_, ()>("evm_setAutomine".into(), (false,))
+        .await
+        .expect("automine off");
+    let journal = Arc::new(MemoryJournal::default());
+    let rail = rail(&c, 1, Duration::from_millis(500), journal.clone());
+    let bob = Address::repeat_byte(0xB0);
+    let i = ix(500, bob, 2_500);
+
+    assert_eq!(
+        rail.submit(&i).await.expect("first"),
+        SubmitOutcome::Unknown
+    );
+    // Still waiting in the mempool at a fair fee: a second attempt leaves it alone.
+    assert!(
+        rail.submit(&i).await.is_err(),
+        "must not replace a healthy pending transaction"
+    );
+    assert_eq!(journal.all().len(), 1);
+    // The node drops it (as nodes do under load): now it is replaced, same nonce.
+    let first_hash = journal.all()[0].tx_hash.clone();
+    c.owner
+        .raw_request::<_, serde_json::Value>("anvil_dropTransaction".into(), (first_hash,))
+        .await
+        .expect("drop");
+    assert_eq!(
+        rail.submit(&i).await.expect("replacement"),
+        SubmitOutcome::Unknown
+    );
+    let sent = journal.all();
+    assert_eq!(sent.len(), 2, "{sent:?}");
+    assert_eq!(
+        sent[0].nonce, sent[1].nonce,
+        "replacement must reuse the nonce"
+    );
+    assert!(sent[1].max_priority_fee_per_gas > sent[0].max_priority_fee_per_gas);
+
+    c.owner
+        .raw_request::<_, String>("evm_mine".into(), ())
+        .await
+        .expect("mine");
+    let status = rail.query(&i.message_id).await.expect("query");
+    let RailStatus::Settled { rail_ref } = status else {
+        panic!("expected settled, got {status:?}");
+    };
+    assert_eq!(
+        rail_ref, sent[1].tx_hash,
+        "the replacement is the one mined"
+    );
+    let token = ITestAdmin::new(c.usdc, &c.owner);
+    assert_eq!(
+        token.balanceOf(bob).call().await.expect("bal"),
+        U256::from(25_000_000u64)
+    );
+    // A further resend finds it paid and sends nothing.
+    assert!(matches!(
+        rail.submit(&i).await.expect("again"),
+        SubmitOutcome::Accepted { .. }
+    ));
+    assert_eq!(journal.all().len(), 2);
+}
+
+/// The deposit scanner finds transfers into watched addresses only.
+#[tokio::test]
+async fn deposit_scanner_finds_watched_transfers() {
+    let Some(c) = chain().await else { return };
+    let token = ITestAdmin::new(c.usdc, &c.owner);
+    let owner: PrivateKeySigner = OWNER_KEY.parse().expect("key");
+    token
+        .mint(owner.address(), U256::from(100_000_000u64))
+        .send()
+        .await
+        .expect("mint")
+        .get_receipt()
+        .await
+        .expect("receipt");
+    let watched_addr = Address::repeat_byte(0xD1);
+    let other = Address::repeat_byte(0xD2);
+    for (to, units) in [(watched_addr, 12_345_678u64), (other, 1_000_000u64)] {
+        ITransfer::new(c.usdc, &c.owner)
+            .transfer(to, U256::from(units))
+            .send()
+            .await
+            .expect("transfer")
+            .get_receipt()
+            .await
+            .expect("receipt");
+    }
+    let rail = rail(
+        &c,
+        1,
+        Duration::from_secs(5),
+        Arc::new(MemoryJournal::default()),
+    );
+    let latest = rail.block_number().await.expect("block");
+    let watched: BTreeSet<String> = [format!("{watched_addr:#x}")].into();
+    let found = rail.scan_deposits(0, latest, &watched).await.expect("scan");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(found[0].units, 12_345_678);
+    assert_eq!(found[0].from, format!("{:#x}", owner.address()));
+    assert_eq!(
+        rail.token_balance(watched_addr).await.expect("bal"),
+        U256::from(12_345_678u64)
     );
 }

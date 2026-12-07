@@ -1,6 +1,6 @@
 //! Writing journals and reading balances.
 
-use crate::model::{Balance, BalanceAmount, BalanceTransaction, List};
+use crate::model::{Balance, BalanceAmount, BalanceTransaction, Direction, List};
 use crate::{Result, Store, StoreError, Tx};
 use ledger_core::{AccountId, Bucket, Currency, Journal};
 use sqlx::Row;
@@ -11,8 +11,10 @@ use std::collections::BTreeMap;
 /// the database checks that again at commit.
 ///
 /// Balance rows are updated in a fixed global order (account, bucket,
-/// currency), so two transactions touching the same accounts always lock
-/// them in the same order and cannot deadlock each other.
+/// currency), so two transactions touching the same accounts lock them in
+/// the same order and cannot deadlock each other. A transaction that posts
+/// several journals must use [`post_journals`], which takes every lock up
+/// front in that same order.
 pub async fn post_journal(tx: &mut Tx<'_>, j: &Journal) -> Result<()> {
     sqlx::query("INSERT INTO journals (id, payment_id, description) VALUES ($1, $2, $3)")
         .bind(j.id.as_str())
@@ -67,6 +69,40 @@ pub async fn post_journal(tx: &mut Tx<'_>, j: &Journal) -> Result<()> {
     Ok(())
 }
 
+/// Post several journals in one transaction. The balance rows of all of them
+/// are locked first, in the global order, so this transaction cannot hold one
+/// row while waiting for another that a single-journal transaction holds in
+/// the opposite order.
+pub async fn post_journals(tx: &mut Tx<'_>, journals: &[Journal]) -> Result<()> {
+    if journals.len() > 1 {
+        let keys: std::collections::BTreeSet<(String, &'static str, &'static str)> = journals
+            .iter()
+            .flat_map(|j| j.entries())
+            .map(|e| {
+                (
+                    e.account.to_string(),
+                    e.bucket.as_str(),
+                    e.amount.currency().code(),
+                )
+            })
+            .collect();
+        for (account, bucket, currency) in keys {
+            sqlx::query(
+                "SELECT 1 FROM balances WHERE account_id = $1 AND bucket = $2 AND currency = $3 FOR UPDATE",
+            )
+            .bind(account)
+            .bind(bucket)
+            .bind(currency)
+            .fetch_optional(&mut **tx)
+            .await?;
+        }
+    }
+    for j in journals {
+        post_journal(tx, j).await?;
+    }
+    Ok(())
+}
+
 /// Lock a client's balance row and return what the client can spend.
 /// Client accounts are liabilities (credit-normal), so the sign flips.
 pub async fn lock_client_available(tx: &mut Tx<'_>, client: &AccountId) -> Result<i64> {
@@ -115,32 +151,28 @@ impl Store {
         })
     }
 
-    /// Ledger entries on a client's account, newest first.
+    /// Ledger entries on a client's account, newest first, paged by entry
+    /// ID (`txn_<n>`) in either direction.
     pub async fn balance_transactions(
         &self,
         client: &AccountId,
         limit: usize,
-        starting_after: Option<&str>,
+        cursor: Option<(Direction, &str)>,
     ) -> Result<List<BalanceTransaction>> {
-        let cursor = match starting_after {
-            Some(s) => Some(
-                s.strip_prefix("txn_")
-                    .and_then(|n| n.parse::<i64>().ok())
-                    .ok_or_else(|| {
-                        StoreError::Invalid("starting_after must be a txn_ id".into())
-                    })?,
-            ),
-            None => None,
+        let (dir, at) = parse_numeric_cursor(cursor, "txn_")?;
+        let (cmp, order) = match dir {
+            Direction::Older => ("<", "DESC"),
+            Direction::Newer => (">", "ASC"),
         };
-        let rows = sqlx::query(
+        let rows = sqlx::query(&format!(
             "SELECT e.id, e.amount, e.bucket, e.journal_id, j.description, j.payment_id,
                     extract(epoch from e.created_at)::bigint AS created
              FROM ledger_entries e JOIN journals j ON j.id = e.journal_id
-             WHERE e.account_id = $1 AND e.currency = 'USD' AND ($2::bigint IS NULL OR e.id < $2)
-             ORDER BY e.id DESC LIMIT $3",
-        )
+             WHERE e.account_id = $1 AND e.currency = 'USD' AND ($2::bigint IS NULL OR e.id {cmp} $2)
+             ORDER BY e.id {order} LIMIT $3"
+        ))
         .bind(client.as_str())
-        .bind(cursor)
+        .bind(at)
         .bind(limit as i64 + 1)
         .fetch_all(self.pool())
         .await?;
@@ -160,6 +192,21 @@ impl Store {
                 })
             })
             .collect::<Result<Vec<_>>>()?;
-        Ok(List::page(data, limit))
+        Ok(List::page(data, limit, dir))
+    }
+}
+
+/// Parse a `prefix_<n>` cursor into its direction and number.
+pub(crate) fn parse_numeric_cursor(
+    cursor: Option<(Direction, &str)>,
+    prefix: &str,
+) -> Result<(Direction, Option<i64>)> {
+    match cursor {
+        None => Ok((Direction::Older, None)),
+        Some((d, s)) => s
+            .strip_prefix(prefix)
+            .and_then(|n| n.parse::<i64>().ok())
+            .map(|n| (d, Some(n)))
+            .ok_or_else(|| StoreError::Invalid(format!("cursor must be a {prefix} id"))),
     }
 }

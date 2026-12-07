@@ -108,6 +108,7 @@ async fn full_flow_over_http() {
     let sim = fedsim::Sim::new(fedsim::Config {
         bank_routing: "021000021".into(),
         bank_inbound_url: format!("{api}/internal/fedwire/inbound"),
+        bank_returns_url: format!("{api}/internal/fedwire/returns"),
         bank_token: ADMIN.into(),
         hours: HoursMode::AlwaysOpen,
         seed: 3,
@@ -139,6 +140,7 @@ async fn full_flow_over_http() {
     let nc: Value = http
         .post(format!("{api}/internal/clients"))
         .bearer_auth(ADMIN)
+        .header("idempotency-key", "onboard-northwind")
         .json(&json!({"name": "Northwind Treasury", "review_threshold": 500_000}))
         .send()
         .await

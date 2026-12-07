@@ -82,4 +82,17 @@ contract PayoutVaultSymbolicTest is Test {
         vault.pause();
         assert(!_pay(OPERATOR, id, to, amount));
     }
+
+    /// For ALL callers other than the proposed owner: accepting ownership fails,
+    /// and proposing a new owner alone changes nothing.
+    function check_ownershipNeedsAcceptance(address next, address caller) public {
+        vm.assume(next != address(0) && caller != next);
+        vm.prank(OWNER);
+        vault.transferOwnership(next);
+        assert(vault.owner() == OWNER);
+        vm.prank(caller);
+        (bool ok,) = address(vault).call(abi.encodeCall(PayoutVault.acceptOwnership, ()));
+        assert(!ok);
+        assert(vault.owner() == OWNER);
+    }
 }

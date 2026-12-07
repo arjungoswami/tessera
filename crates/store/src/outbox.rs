@@ -4,8 +4,9 @@
 //! the change it describes, so an event exists if and only if the change
 //! committed. Delivery is at least once; consumers dedupe on the event ID.
 
-use crate::model::{Event, EventData, List};
-use crate::{Result, Store, StoreError};
+use crate::ledger::parse_numeric_cursor;
+use crate::model::{Direction, Event, EventData, List};
+use crate::{Result, Store};
 use chrono::{DateTime, Utc};
 use ledger_core::AccountId;
 use serde_json::Value;
@@ -33,29 +34,25 @@ fn event_from_row(r: &PgRow) -> Result<Event> {
 }
 
 impl Store {
+    /// A client's events, newest first, paged by `evt_<n>` in either direction.
     pub async fn events(
         &self,
         client: &AccountId,
         limit: usize,
-        starting_after: Option<&str>,
+        cursor: Option<(Direction, &str)>,
     ) -> Result<List<Event>> {
-        let cursor = match starting_after {
-            Some(s) => Some(
-                s.strip_prefix("evt_")
-                    .and_then(|n| n.parse::<i64>().ok())
-                    .ok_or_else(|| {
-                        StoreError::Invalid("starting_after must be an evt_ id".into())
-                    })?,
-            ),
-            None => None,
+        let (dir, at) = parse_numeric_cursor(cursor, "evt_")?;
+        let (cmp, order) = match dir {
+            Direction::Older => ("<", "DESC"),
+            Direction::Newer => (">", "ASC"),
         };
-        let rows = sqlx::query(
+        let rows = sqlx::query(&format!(
             "SELECT id, topic, payload, extract(epoch from created_at)::bigint AS created
-             FROM outbox WHERE client_id = $1 AND ($2::bigint IS NULL OR id < $2)
-             ORDER BY id DESC LIMIT $3",
-        )
+             FROM outbox WHERE client_id = $1 AND ($2::bigint IS NULL OR id {cmp} $2)
+             ORDER BY id {order} LIMIT $3"
+        ))
         .bind(client.as_str())
-        .bind(cursor)
+        .bind(at)
         .bind(limit as i64 + 1)
         .fetch_all(self.pool())
         .await?;
@@ -63,7 +60,7 @@ impl Store {
             .iter()
             .map(event_from_row)
             .collect::<Result<Vec<_>>>()?;
-        Ok(List::page(data, limit))
+        Ok(List::page(data, limit, dir))
     }
 
     /// Lease undelivered events for the webhook worker.
@@ -108,6 +105,19 @@ impl Store {
             .bind(outbox_id)
             .execute(self.pool())
             .await?;
+        Ok(())
+    }
+
+    /// Stop retrying an event that keeps failing. It stays readable through
+    /// `GET /v1/events`, and `last_error` says why delivery stopped.
+    pub async fn mark_delivery_dead(&self, outbox_id: i64, error: &str) -> Result<()> {
+        sqlx::query(
+            "UPDATE outbox SET last_error = $2, next_attempt_at = 'infinity' WHERE id = $1",
+        )
+        .bind(outbox_id)
+        .bind(format!("gave up after repeated failures: {error}"))
+        .execute(self.pool())
+        .await?;
         Ok(())
     }
 

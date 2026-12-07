@@ -12,18 +12,23 @@ import {IERC20} from "./interfaces/IERC20.sol";
 ///     a resend after a crash or timeout can never pay twice. This is the
 ///     on-chain counterpart of the core's idempotency rules.
 ///  2. Only the operator can pay out, and nothing can be paid while paused.
-///  3. Outflow per UTC day never exceeds `dailyLimit` (blast-radius cap if the
-///     operator key is compromised).
+///  3. Outflow within one UTC calendar day never exceeds `dailyLimit`. This caps
+///     the damage if the operator key is stolen. Because the window resets at
+///     midnight UTC, up to twice the limit can leave across a midnight boundary.
 ///  4. Conservation: the vault's balance only decreases through `payout`, by
 ///     exactly the amount paid, and `totalPaid` tracks every outflow.
 ///
-/// Roles: `owner` (configuration; in production a multisig), `operator` (the
-/// payment core's signer, ideally HSM/MPC-backed), `guardian` (can pause, cannot
-/// unpause). Pausing is cheap and fast; unpausing needs the owner.
+/// Roles: `owner` (configuration; should be a multisig such as a Safe),
+/// `operator` (the payment service's signer, ideally kept in an HSM or MPC
+/// service), `guardian` (can pause, cannot unpause). Pausing is quick and
+/// cheap; unpausing needs the owner. Ownership moves in two steps: the current
+/// owner proposes a new owner, and the new owner must accept, so a mistyped
+/// address can never take control.
 contract PayoutVault {
     IERC20 public immutable token;
 
     address public owner;
+    address public pendingOwner;
     address public operator;
     address public guardian;
     bool public paused;
@@ -41,6 +46,7 @@ contract PayoutVault {
     event OperatorSet(address indexed operator);
     event GuardianSet(address indexed guardian);
     event DailyLimitSet(uint256 limit);
+    event OwnershipTransferStarted(address indexed from, address indexed to);
     event OwnershipTransferred(address indexed from, address indexed to);
 
     error NotOwner();
@@ -52,6 +58,9 @@ contract PayoutVault {
     error ZeroAmount();
     error DailyLimitExceeded(uint256 requested, uint256 remaining);
     error TransferFailed();
+    error InvalidRecipient();
+    error NotPendingOwner();
+    error NotAContract();
 
     modifier onlyOwner() {
         if (msg.sender != owner) revert NotOwner();
@@ -73,6 +82,9 @@ contract PayoutVault {
         {
             revert ZeroAddress();
         }
+        // A token address with no code would make every transfer "succeed"
+        // without moving anything.
+        if (address(token_).code.length == 0) revert NotAContract();
         token = token_;
         owner = owner_;
         operator = operator_;
@@ -89,6 +101,9 @@ contract PayoutVault {
     function payout(bytes32 messageId, address to, uint256 amount) external onlyOperator whenNotPaused {
         if (executed[messageId]) revert AlreadyExecuted(messageId);
         if (to == address(0)) revert ZeroAddress();
+        // Paying the vault itself would count as paid without anything leaving;
+        // paying the token contract would lose the funds.
+        if (to == address(this) || to == address(token)) revert InvalidRecipient();
         if (amount == 0) revert ZeroAmount();
 
         _rollDay();
@@ -140,10 +155,19 @@ contract PayoutVault {
         emit DailyLimitSet(limit);
     }
 
+    /// Step 1 of 2: propose a new owner. Nothing changes until they accept.
     function transferOwnership(address newOwner) external onlyOwner {
         if (newOwner == address(0)) revert ZeroAddress();
-        emit OwnershipTransferred(owner, newOwner);
-        owner = newOwner;
+        pendingOwner = newOwner;
+        emit OwnershipTransferStarted(owner, newOwner);
+    }
+
+    /// Step 2 of 2: the proposed owner accepts.
+    function acceptOwnership() external {
+        if (msg.sender != pendingOwner) revert NotPendingOwner();
+        emit OwnershipTransferred(owner, msg.sender);
+        owner = msg.sender;
+        pendingOwner = address(0);
     }
 
     function _rollDay() private {

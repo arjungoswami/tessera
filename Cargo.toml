@@ -30,10 +30,11 @@ sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio",
 sha2 = "0.10"
 hex = "0.4"
 hmac = "0.12"
+base64 = "0.22"
 ulid = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-alloy = { version = "1", default-features = false, features = ["std", "providers", "provider-http", "signers", "signer-local", "contract", "sol-types", "rpc-types", "network", "reqwest-rustls-tls"] }
+alloy = { version = "1", default-features = false, features = ["std", "providers", "provider-http", "signers", "signer-local", "contract", "sol-types", "rpc-types", "network", "reqwest-rustls-tls", "rpc-client", "transports"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

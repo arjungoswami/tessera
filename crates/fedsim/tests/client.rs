@@ -11,6 +11,7 @@ async fn start(faults: Faults) -> (String, Sim) {
     let sim = Sim::new(Config {
         bank_routing: "021000021".into(),
         bank_inbound_url: "http://127.0.0.1:1/unused".into(),
+        bank_returns_url: "http://127.0.0.1:1/unused".into(),
         bank_token: "t".into(),
         hours: HoursMode::AlwaysOpen,
         seed: 1,

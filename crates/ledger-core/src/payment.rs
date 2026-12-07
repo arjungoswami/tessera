@@ -6,7 +6,9 @@
 //!                |                        |              \-> rejected
 //!                v                        \-> unknown (crash or timeout after send)
 //!          manual_review -> approved | blocked      unknown -> submitted | completed | rejected
-//! created | screening | manual_review | approved -> canceled
+//! created | screening | approved -> canceled      (a payment under review cannot be canceled)
+//! approved -> manual_review                        (its counterparty was blocked after approval)
+//! completed -> returned (the beneficiary's bank sends the money back later)
 //! ```
 //!
 //! `unknown` is the important one: after a timeout or a crash between sending
@@ -64,6 +66,9 @@ pub enum PaymentStatus {
     Unknown,
     Completed,
     Rejected,
+    /// Settled, then sent back by the beneficiary's bank (pacs.004). Only the
+    /// rail can cause this; the core never moves a payment here by itself.
+    Returned,
 }
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
@@ -77,7 +82,7 @@ impl PaymentStatus {
     pub fn is_terminal(self) -> bool {
         matches!(
             self,
-            Self::Completed | Self::Rejected | Self::Blocked | Self::Canceled
+            Self::Completed | Self::Rejected | Self::Blocked | Self::Canceled | Self::Returned
         )
     }
 
@@ -92,7 +97,7 @@ impl PaymentStatus {
         self == Self::Submitted
     }
 
-    pub const ALL: [PaymentStatus; 11] = [
+    pub const ALL: [PaymentStatus; 12] = [
         Self::Created,
         Self::Screening,
         Self::ManualReview,
@@ -104,6 +109,7 @@ impl PaymentStatus {
         Self::Unknown,
         Self::Completed,
         Self::Rejected,
+        Self::Returned,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -119,6 +125,7 @@ impl PaymentStatus {
             Self::Unknown => "unknown",
             Self::Completed => "completed",
             Self::Rejected => "rejected",
+            Self::Returned => "returned",
         }
     }
 
@@ -135,7 +142,8 @@ impl PaymentStatus {
                 | (Screening, ManualReview)
                 | (ManualReview, Approved)
                 | (ManualReview, Blocked)
-                | (Created | Screening | ManualReview | Approved, Canceled)
+                | (Created | Screening | Approved, Canceled)
+                | (Approved, ManualReview)
                 | (Approved, Submitting)
                 | (Submitting, Submitted)
                 | (Submitting, Rejected)
@@ -145,6 +153,7 @@ impl PaymentStatus {
                 | (Unknown, Submitted)
                 | (Unknown, Completed)
                 | (Unknown, Rejected)
+                | (Completed, Returned)
         )
     }
 
@@ -173,6 +182,13 @@ mod tests {
     }
 
     #[test]
+    fn a_payment_under_review_cannot_be_canceled() {
+        // Otherwise a client could pull a payment out of a sanctions review.
+        assert!(ManualReview.transition(Canceled).is_err());
+        assert!(ManualReview.transition(Blocked).is_ok());
+    }
+
+    #[test]
     fn cannot_cancel_after_submit() {
         assert!(Submitting.transition(Canceled).is_err());
         assert!(Submitted.transition(Canceled).is_err());
@@ -184,12 +200,15 @@ mod tests {
         assert!(Unknown.transition(Completed).is_ok());
     }
 
+    /// Final states admit no further moves by the core. The one exception is
+    /// a settled payment that the rail later returns.
     #[test]
     fn terminal_states_are_final() {
         let all = super::PaymentStatus::ALL;
         for from in all.iter().filter(|s| s.is_terminal()) {
             for to in all {
-                assert!(!from.can_transition_to(to), "{from:?} -> {to:?}");
+                let allowed = *from == Completed && to == Returned;
+                assert_eq!(from.can_transition_to(to), allowed, "{from:?} -> {to:?}");
             }
         }
     }

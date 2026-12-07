@@ -13,6 +13,7 @@
 #[cfg(feature = "base")]
 pub mod base_usdc;
 pub mod calendar;
+pub mod chain;
 pub mod fedwire_http;
 pub mod fedwire_sim;
 pub mod iso20022;
@@ -112,6 +113,11 @@ pub trait RailAdapter {
 pub trait Rail: Send + Sync {
     async fn submit(&self, ix: &Instruction) -> Result<SubmitOutcome, RailError>;
     async fn query(&self, message_id: &str) -> Result<RailStatus, RailError>;
+    /// Like [`Rail::query`], but the rail may also check that what it paid
+    /// matches the instruction (recipient and amount).
+    async fn query_for(&self, ix: &Instruction) -> Result<RailStatus, RailError> {
+        self.query(&ix.message_id).await
+    }
 }
 
 /// The in-memory simulator behind the async trait, so the service's workers

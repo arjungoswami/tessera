@@ -2,7 +2,7 @@
 
 #![allow(dead_code)]
 
-use api::config::WorkerConfig;
+use api::config::{Controls, WorkerConfig};
 use api::{AppState, Chaos, Rails};
 use rails::calendar::HoursMode;
 use rails::Rail;
@@ -63,18 +63,24 @@ pub fn fast_workers() -> WorkerConfig {
 }
 
 pub fn state(store: Store, fedwire: Arc<dyn Rail>, chaos: Option<Chaos>) -> AppState {
-    AppState {
+    let mut st = AppState::new(
         store,
-        rails: Rails {
+        Rails {
             fedwire,
             base_usdc: None,
             fedwire_http: None,
             base_vault: None,
         },
-        sanctions: sanctions(),
-        admin_token: ADMIN.into(),
-        hours: HoursMode::AlwaysOpen,
-        workers: fast_workers(),
-        chaos: chaos.map(Arc::new),
-    }
+        sanctions(),
+        ADMIN,
+        HoursMode::AlwaysOpen,
+        fast_workers(),
+        Controls {
+            // The tests' webhook receiver runs on 127.0.0.1.
+            allow_private_webhooks: true,
+            ..Controls::default()
+        },
+    );
+    st.chaos = chaos.map(Arc::new);
+    st
 }

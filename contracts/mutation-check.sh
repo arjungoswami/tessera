@@ -21,6 +21,11 @@ mutations=(
   "limit: never resets|s/spentToday = 0;//"
   "conservation: totalPaid not tracked|s/totalPaid \+= amount;//"
   "guardian: can unpause|s/function unpause\(\) external onlyOwner/function unpause() external/"
+  "owner: anyone can propose an owner|s/function transferOwnership\(address newOwner\) external onlyOwner/function transferOwnership(address newOwner) external/"
+  "owner: no acceptance needed|s/if \(msg\.sender != pendingOwner\) revert NotPendingOwner\(\);//"
+  "limit: the day is an hour|s/uint256 day = block\.timestamp \/ 1 days;/uint256 day = block.timestamp \/ 1 hours;/"
+  "token: return value ignored|s/\|\| \(data\.length != 0 && !abi\.decode\(data, \(bool\)\)\)//"
+  "recipient: vault and token allowed|s/if \(to == address\(this\) \|\| to == address\(token\)\) revert InvalidRecipient\(\);//"
 )
 
 export FOUNDRY_FUZZ_RUNS=256
@@ -36,6 +41,12 @@ for m in "${mutations[@]}"; do
   perl -0pi -e "$sub" "$work/c/src/PayoutVault.sol"
   if cmp -s "$here/src/PayoutVault.sol" "$work/c/src/PayoutVault.sol"; then
     printf '%-45s %s\n' "$name" "ERROR: mutation did not apply"
+    survived=$((survived + 1))
+    continue
+  fi
+  # A mutation that does not compile proves nothing; report it as an error.
+  if ! (cd "$work/c" && forge build >/dev/null 2>&1); then
+    printf '%-45s %s\n' "$name" "ERROR: mutated contract does not compile"
     survived=$((survived + 1))
     continue
   fi

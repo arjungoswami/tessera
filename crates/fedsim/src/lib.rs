@@ -20,6 +20,10 @@
 //!   end-of-day reconciliation.
 //! - **Inbound wires.** `/fedwire/admin/inbound` creates a wire from another
 //!   bank and delivers it to the core as a pacs.008.
+//! - **Returns.** `/fedwire/returns` accepts a pacs.004 sending an inbound
+//!   wire back (full amount, once). `/fedwire/admin/return_outbound` makes a
+//!   beneficiary's bank return one of our settled wires, delivered to the
+//!   core as a pacs.004 linked to our original message ID.
 
 use axum::body::Bytes;
 use axum::extract::State;
@@ -29,7 +33,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, NaiveDate, Utc};
 use rails::calendar::{self, HoursMode};
-use rails::iso20022::{valid_aba, CreditTransfer, Pacs002, Pacs008, Pacs028, TxSts};
+use rails::iso20022::{valid_aba, CreditTransfer, Pacs002, Pacs004, Pacs008, Pacs028, TxSts};
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
@@ -52,6 +56,8 @@ pub struct Config {
     pub bank_routing: String,
     /// Where inbound pacs.008 messages are delivered (the core's endpoint).
     pub bank_inbound_url: String,
+    /// Where returns of our settled wires (pacs.004) are delivered.
+    pub bank_returns_url: String,
     /// Bearer token for the core's internal endpoints.
     pub bank_token: String,
     pub hours: HoursMode,
@@ -86,6 +92,10 @@ struct Inner {
     seq: u64,
     outbound: BTreeMap<String, Record>,
     statement: Vec<StatementLine>,
+    /// Inbound IMADs already returned (each can be returned once).
+    returned_inbound: BTreeMap<String, String>,
+    /// Our settled messages that the beneficiary bank returned: msg -> IMAD.
+    returned_outbound: BTreeMap<String, String>,
 }
 
 #[derive(Clone)]
@@ -103,6 +113,8 @@ impl Sim {
                 seq: 0,
                 outbound: BTreeMap::new(),
                 statement: Vec::new(),
+                returned_inbound: BTreeMap::new(),
+                returned_outbound: BTreeMap::new(),
             })),
             http: reqwest::Client::new(),
         }
@@ -385,6 +397,173 @@ async fn inbound(State(sim): State<Sim>, Json(req): Json<InboundRequest>) -> Res
     .into_response()
 }
 
+/// `POST /fedwire/returns`: we send an inbound wire back (pacs.004).
+async fn returns(State(sim): State<Sim>, body: Bytes) -> Response {
+    let now = Utc::now();
+    let Ok(text) = std::str::from_utf8(&body) else {
+        return (StatusCode::BAD_REQUEST, "not utf-8").into_response();
+    };
+    let msg = match Pacs004::from_xml(text) {
+        Ok(m) => m,
+        Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    };
+    let mut g = match sim.lock() {
+        Ok(g) => g,
+        Err(r) => return r,
+    };
+    let faults = g.cfg.faults;
+    if g.rng.gen_bool(faults.fail_before.clamp(0.0, 1.0)) {
+        return (StatusCode::SERVICE_UNAVAILABLE, "try again").into_response();
+    }
+    let tx = msg.ret.tx_inf.clone();
+    if let Some(rec) = g.outbound.get(&tx.rtr_id).cloned() {
+        return report(&rec, now);
+    }
+    let original_amount = g
+        .statement
+        .iter()
+        .find(|l| l.direction == "credit" && l.imad == tx.orgnl_instr_id)
+        .map(|l| l.amount);
+    let amount = msg.amount_minor().ok();
+    let reject = |info: &str| Some(("NARR".to_owned(), info.to_owned()));
+    let reason = match (original_amount, amount) {
+        (None, _) => reject("original transfer not found"),
+        _ if g.returned_inbound.contains_key(&tx.orgnl_instr_id) => reject("already returned"),
+        (Some(a), Some(b)) if a != b => reject("only full returns are accepted"),
+        (_, None) => reject("invalid amount"),
+        _ => None,
+    };
+    let rec = match (reason, amount) {
+        (None, Some(amount)) => {
+            let imad = g.imad(now);
+            g.statement.push(StatementLine {
+                imad: imad.clone(),
+                message_id: tx.rtr_id.clone(),
+                direction: "debit",
+                amount,
+                value_date: now.date_naive(),
+                counterparty: format!("return of {}", tx.orgnl_instr_id),
+                at: now,
+            });
+            g.returned_inbound
+                .insert(tx.orgnl_instr_id.clone(), tx.rtr_id.clone());
+            Record {
+                instr_id: tx.rtr_id.clone(),
+                end_to_end_id: tx.orgnl_instr_id.clone(),
+                status: TxSts::ACSC,
+                reason: None,
+                imad: Some(imad),
+            }
+        }
+        (reason, _) => Record {
+            instr_id: tx.rtr_id.clone(),
+            end_to_end_id: tx.orgnl_instr_id.clone(),
+            status: TxSts::RJCT,
+            reason: reason.or_else(|| reject("invalid return")),
+            imad: None,
+        },
+    };
+    g.outbound.insert(tx.rtr_id.clone(), rec.clone());
+    if g.rng.gen_bool(faults.drop_response.clamp(0.0, 1.0)) {
+        return (StatusCode::GATEWAY_TIMEOUT, "").into_response();
+    }
+    report(&rec, now)
+}
+
+#[derive(Deserialize)]
+struct ReturnOutboundRequest {
+    message_id: String,
+    #[serde(default = "default_return_reason")]
+    reason: String,
+}
+
+fn default_return_reason() -> String {
+    "account closed".into()
+}
+
+/// `POST /fedwire/admin/return_outbound`: the beneficiary's bank sends one
+/// of our settled wires back. Calling it again redelivers the same return.
+async fn return_outbound(
+    State(sim): State<Sim>,
+    Json(req): Json<ReturnOutboundRequest>,
+) -> Response {
+    let now = Utc::now();
+    let (imad, amount, url, token) = {
+        let mut g = match sim.lock() {
+            Ok(g) => g,
+            Err(r) => return r,
+        };
+        let settled = g
+            .outbound
+            .get(&req.message_id)
+            .is_some_and(|r| r.status == TxSts::ACSC);
+        let amount = g
+            .statement
+            .iter()
+            .find(|l| l.direction == "debit" && l.message_id == req.message_id)
+            .map(|l| l.amount);
+        let Some(amount) = amount.filter(|_| settled) else {
+            return (
+                StatusCode::NOT_FOUND,
+                "no settled wire with that message ID",
+            )
+                .into_response();
+        };
+        let imad = match g.returned_outbound.get(&req.message_id).cloned() {
+            Some(imad) => imad,
+            None => {
+                let imad = g.imad(now);
+                g.statement.push(StatementLine {
+                    imad: imad.clone(),
+                    message_id: imad.clone(),
+                    direction: "credit",
+                    amount,
+                    value_date: now.date_naive(),
+                    counterparty: format!("return of {}", req.message_id),
+                    at: now,
+                });
+                g.returned_outbound
+                    .insert(req.message_id.clone(), imad.clone());
+                imad
+            }
+        };
+        (
+            imad,
+            amount,
+            g.cfg.bank_returns_url.clone(),
+            g.cfg.bank_token.clone(),
+        )
+    };
+    let msg = Pacs004::new(
+        &imad,
+        &req.message_id,
+        amount,
+        now.date_naive(),
+        now,
+        "AC04",
+        &req.reason,
+    );
+    let body = match msg.to_xml() {
+        Ok(b) => b,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    };
+    let sent = sim
+        .http
+        .post(url)
+        .bearer_auth(token)
+        .header("content-type", "application/xml")
+        .body(body)
+        .send()
+        .await;
+    let bank_status = sent.as_ref().ok().map(|r| r.status().as_u16());
+    Json(InboundResult {
+        imad,
+        delivered: bank_status.is_some_and(|s| (200..300).contains(&s)),
+        bank_status,
+    })
+    .into_response()
+}
+
 pub fn app(sim: Sim) -> Router {
     Router::new()
         .route("/health", get(|| async { "ok" }))
@@ -393,5 +572,7 @@ pub fn app(sim: Sim) -> Router {
         .route("/fedwire/statement", get(statement))
         .route("/fedwire/admin/faults", get(get_faults).post(set_faults))
         .route("/fedwire/admin/inbound", post(inbound))
+        .route("/fedwire/returns", post(returns))
+        .route("/fedwire/admin/return_outbound", post(return_outbound))
         .with_state(sim)
 }

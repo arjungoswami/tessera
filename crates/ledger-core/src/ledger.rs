@@ -32,6 +32,8 @@ pub enum AccountKind {
     Conversion,
     /// Owners' capital; the source of opening balances.
     Equity,
+    /// USDC at client deposit addresses awaiting a sweep.
+    UsdcDeposits,
 }
 
 /// Sub-balance within an account. Client funds move `Available -> Held` when a
@@ -71,6 +73,7 @@ impl AccountKind {
             Self::Fees => "fees",
             Self::Conversion => "conversion",
             Self::Equity => "equity",
+            Self::UsdcDeposits => "usdc_deposits",
         }
     }
 }
@@ -107,6 +110,14 @@ pub mod accounts {
     pub fn equity() -> AccountId {
         AccountId::from_suffix("equity")
     }
+    /// USDC received at client deposit addresses and not yet swept (asset, USDC).
+    pub fn usdc_deposits() -> AccountId {
+        AccountId::from_suffix("usdc_deposits")
+    }
+    /// Fee income (and sub-cent deposit dust).
+    pub fn fees() -> AccountId {
+        AccountId::from_suffix("fees")
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +149,8 @@ pub enum LedgerError {
     ZeroEntry,
     #[error("journal does not balance for {0:?}: off by {1} minor units")]
     Unbalanced(Currency, i64),
+    #[error("a transfer amount must be positive")]
+    NonPositiveTransfer,
     #[error(transparent)]
     Money(#[from] MoneyError),
 }
@@ -199,6 +212,10 @@ impl JournalBuilder {
         credit: (&AccountId, Bucket),
         amount: Money,
     ) -> Result<Self, LedgerError> {
+        // A negative amount would silently move money the other way.
+        if amount.minor() <= 0 {
+            return Err(LedgerError::NonPositiveTransfer);
+        }
         self.debit(debit.0, debit.1, amount)
             .credit(credit.0, credit.1, amount)
     }

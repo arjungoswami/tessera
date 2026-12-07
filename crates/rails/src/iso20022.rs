@@ -3,6 +3,7 @@
 //! - `pacs.008` FI-to-FI customer credit transfer (send a wire)
 //! - `pacs.002` payment status report (accepted and settled, rejected, pending)
 //! - `pacs.028` payment status request (ask about a message after a timeout)
+//! - `pacs.004` payment return (send settled funds back, linked to the original)
 //!
 //! Element names and order follow the schemas; optional elements the core
 //! never sets are left out. Amounts are decimal strings ("1050.25"), parsed
@@ -16,6 +17,7 @@ use serde::{Deserialize, Serialize};
 pub const PACS_008: &str = "urn:iso:std:iso:20022:tech:xsd:pacs.008.001.08";
 pub const PACS_002: &str = "urn:iso:std:iso:20022:tech:xsd:pacs.002.001.10";
 pub const PACS_028: &str = "urn:iso:std:iso:20022:tech:xsd:pacs.028.001.03";
+pub const PACS_004: &str = "urn:iso:std:iso:20022:tech:xsd:pacs.004.001.09";
 
 #[derive(Debug, thiserror::Error)]
 pub enum IsoError {
@@ -423,6 +425,102 @@ impl Pacs028 {
     }
 }
 
+// ----------------------------------------------------------------- pacs.004
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RtrRsnInf {
+    #[serde(rename = "Rsn")]
+    pub rsn: Rsn,
+    #[serde(rename = "AddtlInf", skip_serializing_if = "Option::is_none", default)]
+    pub addtl_inf: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TxInf004 {
+    /// Unique ID of the return itself (the sender's dedupe key).
+    #[serde(rename = "RtrId")]
+    pub rtr_id: String,
+    /// The message being returned (its IMAD, or our original message ID).
+    #[serde(rename = "OrgnlInstrId")]
+    pub orgnl_instr_id: String,
+    #[serde(rename = "RtrdIntrBkSttlmAmt")]
+    pub rtrd_intr_bk_sttlm_amt: Amount,
+    #[serde(rename = "IntrBkSttlmDt")]
+    pub intr_bk_sttlm_dt: String,
+    #[serde(rename = "RtrRsnInf")]
+    pub rtr_rsn_inf: RtrRsnInf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PmtRtr {
+    #[serde(rename = "GrpHdr")]
+    pub grp_hdr: GrpHdr008,
+    #[serde(rename = "TxInf")]
+    pub tx_inf: TxInf004,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename = "Document")]
+pub struct Pacs004 {
+    #[serde(rename = "@xmlns")]
+    pub xmlns: String,
+    #[serde(rename = "PmtRtr")]
+    pub ret: PmtRtr,
+}
+
+impl Pacs004 {
+    pub fn new(
+        return_id: &str,
+        original: &str,
+        amount_minor: i64,
+        value_date: NaiveDate,
+        created: DateTime<Utc>,
+        reason_code: &str,
+        reason: &str,
+    ) -> Self {
+        Self {
+            xmlns: PACS_004.into(),
+            ret: PmtRtr {
+                grp_hdr: GrpHdr008 {
+                    msg_id: return_id.into(),
+                    cre_dt_tm: created.to_rfc3339_opts(SecondsFormat::Secs, true),
+                    nb_of_txs: "1".into(),
+                    sttlm_inf: SttlmInf {
+                        sttlm_mtd: "CLRG".into(),
+                    },
+                },
+                tx_inf: TxInf004 {
+                    rtr_id: return_id.into(),
+                    orgnl_instr_id: original.into(),
+                    rtrd_intr_bk_sttlm_amt: Amount {
+                        ccy: "USD".into(),
+                        value: format_minor(amount_minor, 2),
+                    },
+                    intr_bk_sttlm_dt: value_date.to_string(),
+                    rtr_rsn_inf: RtrRsnInf {
+                        rsn: Rsn {
+                            cd: reason_code.into(),
+                        },
+                        addtl_inf: Some(reason.into()),
+                    },
+                },
+            },
+        }
+    }
+
+    pub fn to_xml(&self) -> Result<String, IsoError> {
+        Ok(to_string(self)?)
+    }
+
+    pub fn from_xml(s: &str) -> Result<Self, IsoError> {
+        Ok(from_str(s)?)
+    }
+
+    pub fn amount_minor(&self) -> Result<i64, IsoError> {
+        parse_minor(&self.ret.tx_inf.rtrd_intr_bk_sttlm_amt.value, 2)
+    }
+}
+
 // ------------------------------------------------------------------ amounts
 
 /// Format integer minor units as a decimal string: (105025, 2) -> "1050.25".
@@ -444,6 +542,7 @@ pub fn parse_minor(s: &str, decimals: u32) -> Result<i64, IsoError> {
     let bad = || IsoError::Amount(s.to_owned());
     let (int, frac) = s.split_once('.').unwrap_or((s, ""));
     if int.is_empty()
+        || (s.contains('.') && frac.is_empty())
         || !int.bytes().all(|b| b.is_ascii_digit())
         || !frac.bytes().all(|b| b.is_ascii_digit())
         || frac.len() > decimals as usize
@@ -529,6 +628,22 @@ mod tests {
                 .map(|s| s.rsn.cd.as_str()),
             Some("AC03")
         );
+    }
+
+    #[test]
+    fn pacs004_round_trips() {
+        let r = Pacs004::new(
+            "ret_inb_1",
+            "20261207TSRASIM1000001",
+            7_500,
+            NaiveDate::from_ymd_opt(2026, 12, 7).expect("date"),
+            DateTime::from_timestamp(1_796_000_000, 0).expect("ts"),
+            "NARR",
+            "beneficiary unknown",
+        );
+        let back = Pacs004::from_xml(&r.to_xml().expect("xml")).expect("parse");
+        assert_eq!(back, r);
+        assert_eq!(back.amount_minor().expect("amount"), 7_500);
     }
 
     #[test]

@@ -13,6 +13,8 @@ methods {
     function paused() external returns (bool) envfree;
     function operator() external returns (address) envfree;
     function owner() external returns (address) envfree;
+    function pendingOwner() external returns (address) envfree;
+    function guardian() external returns (address) envfree;
     function usdc.balanceOf(address) external returns (uint256) envfree;
 }
 
@@ -69,7 +71,11 @@ rule payoutRespectsDailyLimit(env e, bytes32 id, address to, uint256 amount) {
 }
 
 /// Only the owner can lift a pause (the guardian can pause but not unpause).
-rule onlyOwnerUnpauses(env e, method f, calldataarg args) {
+/// `payout` is excluded: it always reverts while paused (`pausedBlocksPayout`),
+/// so the rule would be vacuous for it and fail the sanity check.
+rule onlyOwnerUnpauses(env e, method f, calldataarg args) filtered {
+    f -> f.selector != sig:payout(bytes32, address, uint256).selector
+} {
     require paused();
     f(e, args);
     assert !paused() => e.msg.sender == owner();
@@ -80,4 +86,33 @@ rule onlyOwnerSetsOperator(env e, method f, calldataarg args) {
     address before = operator();
     f(e, args);
     assert operator() != before => e.msg.sender == owner();
+}
+
+/// Configuration (guardian, daily limit, proposed owner) changes only by the
+/// owner, except that the proposed owner clears the proposal by accepting it.
+rule onlyOwnerConfigures(env e, method f, calldataarg args) {
+    address guardianBefore = guardian();
+    uint256 limitBefore = dailyLimit();
+    address pendingBefore = pendingOwner();
+    address ownerBefore = owner();
+    f(e, args);
+    assert guardian() != guardianBefore => e.msg.sender == ownerBefore;
+    assert dailyLimit() != limitBefore => e.msg.sender == ownerBefore;
+    assert pendingOwner() != pendingBefore =>
+        (e.msg.sender == ownerBefore || (e.msg.sender == pendingBefore && pendingOwner() == 0));
+}
+
+/// The owner changes only when the proposed owner accepts.
+rule ownerChangesOnlyByAcceptance(env e, method f, calldataarg args) {
+    address ownerBefore = owner();
+    address pendingBefore = pendingOwner();
+    f(e, args);
+    assert owner() != ownerBefore => (e.msg.sender == pendingBefore && owner() == pendingBefore);
+}
+
+/// Only the guardian or the owner can pause.
+rule onlyGuardianOrOwnerPauses(env e, method f, calldataarg args) {
+    require !paused();
+    f(e, args);
+    assert paused() => (e.msg.sender == guardian() || e.msg.sender == owner());
 }
